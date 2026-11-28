@@ -8,6 +8,7 @@ import {
   type AudioStatus,
 } from 'expo-audio';
 import { useSyncExternalStore } from 'react';
+import { Platform } from 'react-native';
 
 import { getSettingsSnapshot, settingsActions, type AudioEffectMode, type AudioQuality } from '@/features/settings/store';
 import { formatApiError } from '@/lib/api-parse';
@@ -18,6 +19,14 @@ import { offlineCacheActions } from './cache-store';
 import { playHistoryActions } from './history-store';
 import { loadLyricLines } from './lyrics';
 import { resolveSongSource } from './song-url';
+import {
+  cancelOtherStreamPrefetches,
+  getStreamCachedUri,
+  invalidateStreamCache,
+  isRemoteHttpUri,
+  prefetchStreamCache,
+  setProtectedStreamUri,
+} from './stream-cache';
 import type { LyricLine, LyricsStatus, PlayMode, PlayerTrack } from './types';
 
 export type PlayerState = {
@@ -111,6 +120,11 @@ let seekSequence = 0;
 let seekingActive = false;
 let seekingHoldTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSeekAt = 0;
+let desiredPlaying = false;
+let activePlaybackUri = '';
+let activeRemoteUri = '';
+let activeTrackHash = '';
+let activeTrackQuality: AudioQuality = '320';
 let failStreak = 0;
 let advanceTimer: ReturnType<typeof setTimeout> | null = null;
 // 每次“建立新队列”都会自增；后台补齐歌单剩余曲目时靠它判断队列是否已被替换。
@@ -155,7 +169,10 @@ function ensureAudioPlayer(): AudioPlayer {
     return audioPlayer;
   }
 
-  audioPlayer = createAudioPlayer(null, { updateInterval: 500 });
+  audioPlayer = createAudioPlayer(null, {
+    updateInterval: 500,
+    keepAudioSessionActive: true,
+  });
   audioPlayer.addListener('playbackStatusUpdate', handlePlaybackStatus);
   applyNativeAudioEffect(getSettingsSnapshot().audioEffect, audioPlayer);
   void setAudioModeAsync({
@@ -174,9 +191,21 @@ function handlePlaybackStatus(status: AudioStatus) {
     durationMs: status.duration > 0 ? Math.round(status.duration * 1000) : current.durationMs,
   });
 
+  if (!seekingActive) {
+    if (status.playing || status.timeControlStatus === 'waitingToPlayAtSpecifiedRate') {
+      desiredPlaying = true;
+    } else if (
+      Platform.OS === 'ios'
+        ? status.timeControlStatus === 'paused'
+        : !status.isBuffering
+    ) {
+      desiredPlaying = false;
+    }
+  }
+
   const state = playerStore.getState();
-  const playing = seekingActive ? state.playing : status.playing;
-  const buffering = status.isBuffering && !status.playing;
+  const playing = seekingActive ? desiredPlaying : status.playing;
+  const buffering = seekingActive ? state.buffering : status.isBuffering && !status.playing;
   if (state.playing !== playing || state.buffering !== buffering) {
     playerStore.setState({ playing, buffering });
   }
@@ -190,11 +219,12 @@ function handleTrackFinished() {
   const { mode, queue, sleepAfterCurrentTrack } = playerStore.getState();
 
   if (sleepAfterCurrentTrack) {
+    desiredPlaying = false;
     const player = ensureAudioPlayer();
     player.pause();
     void player.seekTo(0);
     progressStore.setState({ positionMs: 0 });
-    playerStore.setState({ sleepAfterCurrentTrack: false });
+    playerStore.setState({ playing: false, sleepAfterCurrentTrack: false });
     return;
   }
 
@@ -207,17 +237,25 @@ function handleTrackFinished() {
       return;
     }
 
+    desiredPlaying = false;
     const player = ensureAudioPlayer();
     player.pause();
     void player.seekTo(0);
     progressStore.setState({ positionMs: 0 });
+    playerStore.setState({ playing: false });
     return;
   }
 
   if (mode === 'single' || queue.length <= 1) {
+    desiredPlaying = true;
+    lastSeekAt = Date.now();
+    const expectedLoadSeq = loadSequence;
     const player = ensureAudioPlayer();
-    void player.seekTo(0);
-    player.play();
+    void player.seekTo(0).then(() => {
+      if (expectedLoadSeq === loadSequence && audioPlayer === player && desiredPlaying) {
+        player.play();
+      }
+    });
     return;
   }
 
@@ -255,6 +293,12 @@ async function loadTrackAt(index: number, options?: { autoplay?: boolean }) {
 
   playNextHashes.delete(track.hash);
   const sequence = ++loadSequence;
+  seekSequence += 1;
+  seekingActive = false;
+  if (seekingHoldTimer) {
+    clearTimeout(seekingHoldTimer);
+    seekingHoldTimer = null;
+  }
   playerStore.setState({
     index,
     track,
@@ -272,8 +316,41 @@ async function loadTrackAt(index: number, options?: { autoplay?: boolean }) {
       return;
     }
 
+    seekingActive = false;
+    if (seekingHoldTimer) {
+      clearTimeout(seekingHoldTimer);
+      seekingHoldTimer = null;
+    }
+
+    let playbackUri = source.uri;
+    const isRemote = isRemoteHttpUri(source.uri);
+    if (Platform.OS === 'ios') {
+      cancelOtherStreamPrefetches(track.hash, source.quality, source.uri);
+    }
+    if (Platform.OS === 'ios' && isRemote) {
+      const cachedStreamUri = getStreamCachedUri(track.hash, source.quality, source.uri);
+      if (cachedStreamUri) {
+        playbackUri = cachedStreamUri;
+      } else {
+        // 边播边静默缓存完整文件到本地，首次拖动即可无缝切换本地文件精准 seek
+        void prefetchStreamCache(track.hash, source.quality, source.uri);
+      }
+    }
+
+    activePlaybackUri = playbackUri;
+    activeRemoteUri = isRemote ? source.uri : '';
+    activeTrackHash = track.hash;
+    activeTrackQuality = source.quality;
+    setProtectedStreamUri(playbackUri);
+
+    const autoplay = options?.autoplay !== false;
+    desiredPlaying = autoplay;
+
     const player = ensureAudioPlayer();
-    player.replace({ uri: source.uri });
+    if (!autoplay) {
+      player.pause();
+    }
+    player.replace({ uri: playbackUri });
     const currentRate = playerStore.getState().playbackRate;
     if (currentRate !== 1) {
       player.setPlaybackRate(currentRate);
@@ -281,7 +358,7 @@ async function loadTrackAt(index: number, options?: { autoplay?: boolean }) {
     // 每次换曲重新激活即可同步刷新锁屏元数据;Android 侧同时启动前台服务,
     // 保证息屏后台连续播放不受系统 3 分钟限制。
     player.setActiveForLockScreen(true, lockScreenMetadataFor(track), LOCK_SCREEN_OPTIONS);
-    if (options?.autoplay !== false) {
+    if (autoplay) {
       player.play();
     }
 
@@ -435,7 +512,12 @@ export const playerActions = {
   },
 
   pause() {
-    playerStore.getState().track && audioPlayer?.pause();
+    if (!playerStore.getState().track) {
+      return;
+    }
+    desiredPlaying = false;
+    playerStore.setState({ playing: false });
+    audioPlayer?.pause();
   },
 
   toggle() {
@@ -450,14 +532,30 @@ export const playerActions = {
     }
 
     const player = ensureAudioPlayer();
-    if (playing) {
+    const shouldPause = seekingActive ? desiredPlaying : playing;
+    if (shouldPause) {
+      desiredPlaying = false;
+      playerStore.setState({ playing: false });
       player.pause();
+      return;
+    }
+
+    desiredPlaying = true;
+    if (seekingActive) {
+      playerStore.setState({ playing: true });
       return;
     }
 
     const { positionMs, durationMs } = progressStore.getState();
     if (durationMs > 0 && positionMs >= durationMs - 300) {
-      void player.seekTo(0);
+      lastSeekAt = Date.now();
+      const expectedLoadSeq = loadSequence;
+      void player.seekTo(0).then(() => {
+        if (expectedLoadSeq === loadSequence && audioPlayer === player && desiredPlaying) {
+          player.play();
+        }
+      });
+      return;
     }
     player.play();
   },
@@ -477,7 +575,10 @@ export const playerActions = {
     }
 
     const player = audioPlayer;
-    const wasPlaying = playing || player.playing;
+    const expectedLoadSeq = loadSequence;
+    if (!seekingActive) {
+      desiredPlaying = desiredPlaying || playing || player.playing;
+    }
     const { durationMs } = progressStore.getState();
     const maxSeekMs = durationMs > 500 ? durationMs - 400 : durationMs;
     const clamped = Math.max(0, durationMs > 0 ? Math.min(positionMs, maxSeekMs) : positionMs);
@@ -491,24 +592,94 @@ export const playerActions = {
     seekingHoldTimer = setTimeout(() => {
       if (seq === seekSequence) {
         seekingActive = false;
+        playerStore.setState({ buffering: false });
       }
-    }, 1500);
+    }, 15000);
 
     progressStore.setState({ positionMs: clamped });
 
     try {
+      let swappedToLocal = false;
+
+      // iOS 上直接对远程 HTTP MP3/FLAC seek 容易出现进度走动但静音或回弹问题；
+      // 首次拖动时切换到本地缓存文件再精准 seek，后续拖动全部走本地 0 延迟 seek。
+      if (
+        Platform.OS === 'ios' &&
+        isRemoteHttpUri(activePlaybackUri) &&
+        activeRemoteUri &&
+        activeTrackHash === track.hash
+      ) {
+        let localUri = getStreamCachedUri(activeTrackHash, activeTrackQuality, activeRemoteUri);
+        if (!localUri) {
+          playerStore.setState({ buffering: true });
+          const timeoutPromise = new Promise<null>((resolve) => {
+            setTimeout(() => resolve(null), 12000);
+          });
+          localUri = await Promise.race([
+            prefetchStreamCache(activeTrackHash, activeTrackQuality, activeRemoteUri),
+            timeoutPromise,
+          ]);
+        }
+
+        if (seq !== seekSequence || expectedLoadSeq !== loadSequence || audioPlayer !== player) {
+          return;
+        }
+
+        if (localUri && isRemoteHttpUri(activePlaybackUri)) {
+          // 先暂停再 replace，避免原生 replaceCurrentSource 自动从 0:00 闪播一声
+          setProtectedStreamUri(localUri);
+          player.pause();
+          player.replace({ uri: localUri });
+          activePlaybackUri = localUri;
+          swappedToLocal = true;
+          const currentRate = playerStore.getState().playbackRate;
+          if (currentRate !== 1) {
+            player.setPlaybackRate(currentRate);
+          }
+        }
+      }
+
+      lastSeekAt = Date.now();
       await player.seekTo(clamped / 1000);
-      if (seq !== seekSequence || audioPlayer !== player) {
+      lastSeekAt = Date.now();
+      if (seq !== seekSequence || expectedLoadSeq !== loadSequence || audioPlayer !== player) {
         return;
       }
-      if (wasPlaying && !player.playing) {
-        player.play();
+
+      // 若本地流缓存损坏导致 AVPlayer 未能就绪，立即删除坏缓存并回退到远程流继续播放
+      if (swappedToLocal && !player.isLoaded && activeRemoteUri && activeTrackHash === track.hash) {
+        invalidateStreamCache(activeTrackHash, activeTrackQuality, activeRemoteUri);
+        activePlaybackUri = activeRemoteUri;
+        setProtectedStreamUri('');
+        player.pause();
+        player.replace({ uri: activeRemoteUri });
+        const currentRate = playerStore.getState().playbackRate;
+        if (currentRate !== 1) {
+          player.setPlaybackRate(currentRate);
+        }
+        lastSeekAt = Date.now();
+        await player.seekTo(clamped / 1000);
+        lastSeekAt = Date.now();
+        if (seq !== seekSequence || expectedLoadSeq !== loadSequence || audioPlayer !== player) {
+          return;
+        }
+      }
+
+      if (desiredPlaying) {
+        if (!player.playing) {
+          player.play();
+        }
+      } else if (player.playing) {
+        player.pause();
       }
     } catch {
       // ignore seek errors during track transition
     } finally {
       if (seq === seekSequence) {
         seekingActive = false;
+        if (expectedLoadSeq === loadSequence) {
+          playerStore.setState({ buffering: false });
+        }
         if (seekingHoldTimer) {
           clearTimeout(seekingHoldTimer);
           seekingHoldTimer = null;
@@ -573,24 +744,94 @@ export const playerActions = {
       return;
     }
     const resumePosMs = progressStore.getState().positionMs;
+    desiredPlaying = desiredPlaying || playing;
     const sequence = ++loadSequence;
+    seekSequence += 1;
+    seekingActive = false;
+    if (seekingHoldTimer) {
+      clearTimeout(seekingHoldTimer);
+      seekingHoldTimer = null;
+    }
     playerStore.setState({ loading: true, error: '' });
     try {
       const source = await resolveSongSource(track, quality, { ignoreCache: true });
       if (sequence !== loadSequence) {
         return;
       }
+      let playbackUri = source.uri;
+      const isRemote = isRemoteHttpUri(source.uri);
+      if (Platform.OS === 'ios') {
+        cancelOtherStreamPrefetches(track.hash, source.quality, source.uri);
+      }
+      if (Platform.OS === 'ios' && isRemote) {
+        const cachedStreamUri = getStreamCachedUri(track.hash, source.quality, source.uri);
+        if (cachedStreamUri) {
+          playbackUri = cachedStreamUri;
+        } else if (resumePosMs > 1000) {
+          const timeoutPromise = new Promise<null>((resolve) => {
+            setTimeout(() => resolve(null), 12000);
+          });
+          const downloaded = await Promise.race([
+            prefetchStreamCache(track.hash, source.quality, source.uri),
+            timeoutPromise,
+          ]);
+          if (sequence !== loadSequence) {
+            return;
+          }
+          if (downloaded) {
+            playbackUri = downloaded;
+          }
+        } else {
+          void prefetchStreamCache(track.hash, source.quality, source.uri);
+        }
+      }
+
+      const usedLocalStreamCache = isRemote && !isRemoteHttpUri(playbackUri);
+      activePlaybackUri = playbackUri;
+      activeRemoteUri = isRemote ? source.uri : '';
+      activeTrackHash = track.hash;
+      activeTrackQuality = source.quality;
+      setProtectedStreamUri(playbackUri);
+
       const player = ensureAudioPlayer();
-      player.replace({ uri: source.uri });
+      if (resumePosMs > 1000 || !desiredPlaying) {
+        player.pause();
+      }
+      player.replace({ uri: playbackUri });
       const currentRate = playerStore.getState().playbackRate;
       if (currentRate !== 1) {
         player.setPlaybackRate(currentRate);
       }
       if (resumePosMs > 1000) {
-        void player.seekTo(resumePosMs / 1000);
+        lastSeekAt = Date.now();
+        await player.seekTo(resumePosMs / 1000);
+        lastSeekAt = Date.now();
+        if (sequence !== loadSequence) {
+          return;
+        }
+        if (usedLocalStreamCache && !player.isLoaded) {
+          invalidateStreamCache(track.hash, source.quality, source.uri);
+          activePlaybackUri = source.uri;
+          setProtectedStreamUri('');
+          player.pause();
+          player.replace({ uri: source.uri });
+          if (currentRate !== 1) {
+            player.setPlaybackRate(currentRate);
+          }
+          lastSeekAt = Date.now();
+          await player.seekTo(resumePosMs / 1000);
+          lastSeekAt = Date.now();
+          if (sequence !== loadSequence) {
+            return;
+          }
+        }
       }
-      if (playing) {
-        player.play();
+      if (desiredPlaying) {
+        if (!player.playing) {
+          player.play();
+        }
+      } else if (player.playing) {
+        player.pause();
       }
       playerStore.setState({
         loading: false,
@@ -735,6 +976,18 @@ export const playerActions = {
   clearQueue() {
     playNextHashes.clear();
     loadSequence += 1;
+    seekSequence += 1;
+    seekingActive = false;
+    if (seekingHoldTimer) {
+      clearTimeout(seekingHoldTimer);
+      seekingHoldTimer = null;
+    }
+    desiredPlaying = false;
+    activePlaybackUri = '';
+    activeRemoteUri = '';
+    activeTrackHash = '';
+    setProtectedStreamUri('');
+    cancelOtherStreamPrefetches();
     queueGeneration += 1;
     if (advanceTimer) {
       clearTimeout(advanceTimer);

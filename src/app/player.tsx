@@ -123,6 +123,14 @@ function AppleProgressBar() {
   const [dragValue, setDragValue] = useState<number | null>(null);
   const dragValueRef = useRef<number | null>(null);
   const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (clearTimerRef.current) {
+        clearTimeout(clearTimerRef.current);
+        clearTimerRef.current = null;
+      }
+    };
+  }, []);
   const shownPosition = dragValue ?? positionMs;
   const remainingMs = Math.max(0, durationMs - shownPosition);
 

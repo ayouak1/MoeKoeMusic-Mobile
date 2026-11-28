@@ -1,21 +1,33 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const iosDir = path.resolve("node_modules/expo-audio/ios");
+const iosDir = process.env.EXPO_AUDIO_IOS_DIR
+  ? path.resolve(process.env.EXPO_AUDIO_IOS_DIR)
+  : path.resolve("node_modules/expo-audio/ios");
+
 if (!fs.existsSync(iosDir)) {
   console.log("[patch-ios-audio-fx] expo-audio/ios not found, skipping.");
   process.exit(0);
+}
+
+function mustReplace(content, target, replacement, label) {
+  if (!content.includes(target)) {
+    throw new Error(`[patch-ios-audio-fx] Target not found for: ${label}`);
+  }
+  return content.replace(target, replacement);
 }
 
 // 1. Patch AudioTapProcessor.h
 const headerPath = path.join(iosDir, "AudioTapProcessor.h");
 let header = fs.readFileSync(headerPath, "utf8");
 if (!header.includes("setEffectMode:")) {
-  header = header.replace(
+  header = mustReplace(
+    header,
     "- (void)invalidate;",
     `- (void)invalidate;
 + (void)setEffectMode:(NSString *)mode;
-+ (NSInteger)currentEffectMode;`
++ (NSInteger)currentEffectMode;`,
+    "AudioTapProcessor.h setEffectMode"
   );
   fs.writeFileSync(headerPath, header, "utf8");
   console.log("[patch-ios-audio-fx] Patched AudioTapProcessor.h");
@@ -53,13 +65,20 @@ typedef struct MoeKoeBiquad {
 } MoeKoeBiquad;
 
 static inline float mkClamp(float v) {
+  if (!isfinite(v)) return 0.0f;
   if (v > 0.99f) return 0.99f;
   if (v < -0.99f) return -0.99f;
   return v;
 }
 
 static inline float mkSoftLimit(float v) {
+  if (!isfinite(v)) return 0.0f;
   return tanhf(v * 0.90f);
+}
+
+static inline void mkResetBiquadState(MoeKoeBiquad *bq) {
+  bq->x1L = 0.0f; bq->x2L = 0.0f; bq->y1L = 0.0f; bq->y2L = 0.0f;
+  bq->x1R = 0.0f; bq->x2R = 0.0f; bq->y1R = 0.0f; bq->y2R = 0.0f;
 }
 
 static inline float mkReadFracDelay(const float *buf, int writeIdx, float delaySamples) {
@@ -117,27 +136,40 @@ static void mkSetupPeaking(MoeKoeBiquad *bq, double sampleRate, double freq, dou
 }
 
 static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
-  float inL = *l;
+  float inL = isfinite(*l) ? *l : 0.0f;
   float outL = bq->b0 * inL + bq->b1 * bq->x1L + bq->b2 * bq->x2L - bq->a1 * bq->y1L - bq->a2 * bq->y2L;
-  bq->x2L = bq->x1L; bq->x1L = inL;
-  bq->y2L = bq->y1L; bq->y1L = outL;
+  if (!isfinite(outL)) {
+    mkResetBiquadState(bq);
+    outL = inL;
+  } else {
+    bq->x2L = bq->x1L; bq->x1L = inL;
+    bq->y2L = bq->y1L; bq->y1L = outL;
+  }
   *l = outL;
 
-  float inR = *r;
+  float inR = isfinite(*r) ? *r : 0.0f;
   float outR = bq->b0 * inR + bq->b1 * bq->x1R + bq->b2 * bq->x2R - bq->a1 * bq->y1R - bq->a2 * bq->y2R;
-  bq->x2R = bq->x1R; bq->x1R = inR;
-  bq->y2R = bq->y1R; bq->y1R = outR;
+  if (!isfinite(outR)) {
+    mkResetBiquadState(bq);
+    outR = inR;
+  } else {
+    bq->x2R = bq->x1R; bq->x1R = inR;
+    bq->y2R = bq->y1R; bq->y1R = outR;
+  }
   *r = outR;
 }`;
 
-  impl = impl.replace(
+  impl = mustReplace(
+    impl,
     `#import "AudioTapProcessor.h"
 #import <AudioToolbox/AudioToolbox.h>
 #import <os/lock.h>`,
-    dspImportsAndGlobals
+    dspImportsAndGlobals,
+    "AudioTapProcessor.m imports"
   );
 
-  impl = impl.replace(
+  impl = mustReplace(
+    impl,
     `typedef struct AVAudioTapProcessorContext {
   Boolean isNonInterleaved;
   Boolean supportedTapProcessingFormat;
@@ -164,10 +196,12 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
   MoeKoeBiquad bassShelf;
   MoeKoeBiquad vocalPeak;
   MoeKoeBiquad crispAir;
-} AVAudioTapProcessorContext;`
+} AVAudioTapProcessorContext;`,
+    "AudioTapProcessor.m context struct"
   );
 
-  impl = impl.replace(
+  impl = mustReplace(
+    impl,
     `- (instancetype)initWithPlayer:(AVPlayer *)player {`,
     `+ (void)setEffectMode:(NSString *)mode {
   MoeKoeFxMode next = MoeKoeFxOff;
@@ -184,18 +218,22 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
   return (NSInteger)atomic_load(&g_moekoeFxMode);
 }
 
-- (instancetype)initWithPlayer:(AVPlayer *)player {`
+- (instancetype)initWithPlayer:(AVPlayer *)player {`,
+    "AudioTapProcessor.m setEffectMode"
   );
 
-  impl = impl.replace(
+  impl = mustReplace(
+    impl,
     `  AVAssetTrack *track = _player.currentItem.tracks.firstObject.assetTrack;`,
     `  AVAssetTrack *track = _player.currentItem.tracks.firstObject.assetTrack;
   if (!track) {
     track = [_player.currentItem.asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
-  }`
+  }`,
+    "AudioTapProcessor.m fallback audio track"
   );
 
-  impl = impl.replace(
+  impl = mustReplace(
+    impl,
     `  if (processingFormat->mFormatFlags & kAudioFormatFlagIsNonInterleaved) {
     context->isNonInterleaved = true;
   }
@@ -218,28 +256,59 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
   mkSetupLowShelf(&context->bassShelf, sr, 135.0, 7.0);
   mkSetupPeaking(&context->vocalPeak, sr, 2400.0, 0.9, 5.5);
   mkSetupHighShelf(&context->crispAir, sr, 6000.0, 3.0);
-}`
+}`,
+    "AudioTapProcessor.m tapPrepare"
   );
 
   const fxProcessSnippet = `  if (!context || !context->isValid || !context->self) {
     return;
   }
 
+  MTAudioProcessingTapFlags combinedFlags = flags | (flagsOut ? *flagsOut : 0);
+  if (combinedFlags & kMTAudioProcessingTapFlag_StartOfStream) {
+    memset(context->delayL, 0, sizeof(context->delayL));
+    memset(context->delayR, 0, sizeof(context->delayR));
+    memset(context->itdBufL, 0, sizeof(context->itdBufL));
+    memset(context->itdBufR, 0, sizeof(context->itdBufR));
+    context->delayWriteIdx = 0;
+    context->itdWriteIdx = 0;
+    context->headShadowL = 0.0f;
+    context->headShadowR = 0.0f;
+    context->revHpPrevL = 0.0f;
+    context->revHpPrevR = 0.0f;
+    mkResetBiquadState(&context->bassShelf);
+    mkResetBiquadState(&context->vocalPeak);
+    mkResetBiquadState(&context->crispAir);
+  }
+
+  CMItemCount framesToProcess = numberFrames;
+  if (numberFramesOut && *numberFramesOut >= 0 && *numberFramesOut <= numberFrames) {
+    framesToProcess = *numberFramesOut;
+  }
+
   int fxMode = atomic_load(&g_moekoeFxMode);
-  if (fxMode != MoeKoeFxOff && bufferListInOut && numberFrames > 0) {
+  if (fxMode != MoeKoeFxOff && bufferListInOut && framesToProcess > 0) {
     BOOL nonInterleaved = context->isNonInterleaved;
     Float32 *left = NULL;
     Float32 *right = NULL;
     int stride = 1;
+    CMItemCount maxBufferFrames = framesToProcess;
     if (nonInterleaved && bufferListInOut->mNumberBuffers >= 2) {
       left = (Float32 *)bufferListInOut->mBuffers[0].mData;
       right = (Float32 *)bufferListInOut->mBuffers[1].mData;
       stride = 1;
+      CMItemCount framesL = (CMItemCount)(bufferListInOut->mBuffers[0].mDataByteSize / sizeof(Float32));
+      CMItemCount framesR = (CMItemCount)(bufferListInOut->mBuffers[1].mDataByteSize / sizeof(Float32));
+      maxBufferFrames = framesL < framesR ? framesL : framesR;
     } else if (!nonInterleaved && bufferListInOut->mNumberBuffers >= 1 && bufferListInOut->mBuffers[0].mNumberChannels >= 2) {
       Float32 *interleaved = (Float32 *)bufferListInOut->mBuffers[0].mData;
       left = interleaved;
       right = interleaved + 1;
       stride = (int)bufferListInOut->mBuffers[0].mNumberChannels;
+      maxBufferFrames = (CMItemCount)(bufferListInOut->mBuffers[0].mDataByteSize / (sizeof(Float32) * (size_t)stride));
+    }
+    if (framesToProcess > maxBufferFrames) {
+      framesToProcess = maxBufferFrames;
     }
 
     if (left && right) {
@@ -253,10 +322,10 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
       if (d2 >= MOEK_REVERB_BUF_SIZE) d2 = MOEK_REVERB_BUF_SIZE - 1;
       if (d3 >= MOEK_REVERB_BUF_SIZE) d3 = MOEK_REVERB_BUF_SIZE - 1;
 
-      for (CMItemCount i = 0; i < numberFrames; i++) {
+      for (CMItemCount i = 0; i < framesToProcess; i++) {
         int idx = (int)i * stride;
-        float l = left[idx];
-        float r = right[idx];
+        float l = isfinite(left[idx]) ? left[idx] : 0.0f;
+        float r = isfinite(right[idx]) ? right[idx] : 0.0f;
 
         // 1-pole high-pass (~450Hz) for reverb buffer so spatial reflections stay airy, never muddy
         float hpL = l - context->revHpPrevL;
@@ -366,11 +435,58 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
     }
   }`;
 
-  impl = impl.replace(
+  impl = mustReplace(
+    impl,
+    `    if (_audioProcessingTap) {
+      AVAudioTapProcessorContext *context = (AVAudioTapProcessorContext *)MTAudioProcessingTapGetStorage(_audioProcessingTap);
+      if (context) {
+        context->isValid = NO;
+        context->self = NULL;
+      }
+    }
+    
+    _audioProcessingTap = NULL;`,
+    `    if (_audioProcessingTap) {
+      AVAudioTapProcessorContext *context = (AVAudioTapProcessorContext *)MTAudioProcessingTapGetStorage(_audioProcessingTap);
+      if (context) {
+        context->isValid = NO;
+        context->self = NULL;
+      }
+      CFRelease(_audioProcessingTap);
+      _audioProcessingTap = NULL;
+    }`,
+    "AudioTapProcessor.m uninstallTap CFRelease"
+  );
+
+  impl = mustReplace(
+    impl,
+    `    if (_audioProcessingTap) {
+      AVAudioTapProcessorContext *context = (AVAudioTapProcessorContext *)MTAudioProcessingTapGetStorage(_audioProcessingTap);
+      if (context) {
+        context->isValid = NO;
+        context->self = NULL;
+      }
+    }
+    _audioProcessingTap = NULL;`,
+    `    if (_audioProcessingTap) {
+      AVAudioTapProcessorContext *context = (AVAudioTapProcessorContext *)MTAudioProcessingTapGetStorage(_audioProcessingTap);
+      if (context) {
+        context->isValid = NO;
+        context->self = NULL;
+      }
+      CFRelease(_audioProcessingTap);
+      _audioProcessingTap = NULL;
+    }`,
+    "AudioTapProcessor.m invalidate CFRelease"
+  );
+
+  impl = mustReplace(
+    impl,
     `  if (!context || !context->isValid || !context->self) {
     return;
   }`,
-    fxProcessSnippet
+    fxProcessSnippet,
+    "AudioTapProcessor.m tapProcess"
   );
 
   fs.writeFileSync(implPath, impl, "utf8");
@@ -378,32 +494,315 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
 }
 
 // 3. Patch AudioPlayer.swift:
-//    - Skip JS event bridge when only DSP FX is active
-//    - Retry installTap() in periodic timeObserver when remote tracks finish loading
+//    - Import AVFoundation explicitly
+//    - Skip JS sample bridge when DSP FX is active
+//    - Retry installTap() in periodic timeObserver when tracks finish loading
+//    - Activate AVAudioSession & respect buffering in play(at:)
+//    - Wait for readyToPlay, use safe tolerances, and preserve playback on seekTo()
 const playerSwiftPath = path.join(iosDir, "AudioPlayer.swift");
 let playerSwift = fs.readFileSync(playerSwiftPath, "utf8");
-if (!playerSwift.includes("AudioTapProcessor.currentEffectMode()")) {
-  playerSwift = playerSwift.replace(
-    "          self.samplingEnabled else {",
-    "          self.samplingEnabled,\n          AudioTapProcessor.currentEffectMode() == 0 else {"
+
+if (!playerSwift.includes("import AVFoundation")) {
+  playerSwift = mustReplace(
+    playerSwift,
+    "import ExpoModulesCore\nimport Combine",
+    "import ExpoModulesCore\nimport Combine\nimport AVFoundation",
+    "AudioPlayer.swift import AVFoundation"
   );
-  fs.writeFileSync(playerSwiftPath, playerSwift, "utf8");
+}
+
+if (!playerSwift.includes("private final class ItemReadyBox")) {
+  playerSwift = mustReplace(
+    playerSwift,
+    `private enum AudioConstants {
+  static let playbackStatus = "playbackStatusUpdate"
+  static let audioSample = "audioSampleUpdate"
+}`,
+    `private enum AudioConstants {
+  static let playbackStatus = "playbackStatusUpdate"
+  static let audioSample = "audioSampleUpdate"
+}
+
+private final class ItemReadyBox: @unchecked Sendable {
+  private var resumed = false
+  var statusCancellable: AnyCancellable?
+  var itemCancellable: AnyCancellable?
+
+  func finish(_ ready: Bool, with continuation: CheckedContinuation<Bool, Never>) {
+    guard !resumed else { return }
+    resumed = true
+    statusCancellable?.cancel()
+    itemCancellable?.cancel()
+    statusCancellable = nil
+    itemCancellable = nil
+    continuation.resume(returning: ready)
+  }
+}`,
+    "AudioPlayer.swift ItemReadyBox"
+  );
+}
+
+if (!playerSwift.includes("private let tapLock = NSLock()")) {
+  playerSwift = mustReplace(
+    playerSwift,
+    `  private var audioProcessor: AudioTapProcessor?
+  private var tapInstalled = false
+  private var shouldInstallAudioTap = false`,
+    `  private let tapLock = NSLock()
+  private var audioProcessor: AudioTapProcessor?
+  private var tapInstalled = false
+  private var shouldInstallAudioTap = false`,
+    "AudioPlayer.swift tapLock property"
+  );
+  playerSwift = mustReplace(
+    playerSwift,
+    `  private func installTap() {
+    guard isLoaded else {`,
+    `  private func installTap() {
+    tapLock.lock()
+    defer { tapLock.unlock() }
+    guard isLoaded else {`,
+    "AudioPlayer.swift installTap lock"
+  );
+  playerSwift = mustReplace(
+    playerSwift,
+    `  private func uninstallTap() {
+    tapInstalled = false`,
+    `  private func uninstallTap() {
+    tapLock.lock()
+    defer { tapLock.unlock() }
+    tapInstalled = false`,
+    "AudioPlayer.swift uninstallTap lock"
+  );
+}
+
+if (!playerSwift.includes("AudioTapProcessor.currentEffectMode()")) {
+  playerSwift = mustReplace(
+    playerSwift,
+    "          self.samplingEnabled else {",
+    "          self.samplingEnabled,\n          AudioTapProcessor.currentEffectMode() == 0 else {",
+    "AudioPlayer.swift skip JS sample emit"
+  );
   console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (skip JS emit)");
 }
+
 if (!playerSwift.includes("retry installTap when tracks become ready")) {
-  playerSwift = playerSwift.replace(
-    "      self.updateStatus(with: [",
-    `      // retry installTap when tracks become ready
+  playerSwift = mustReplace(
+    playerSwift,
+    `    timeToken = ref.addPeriodicTimeObserver(forInterval: interval, queue: nil) { [weak self] time in
+      guard let self else {
+        return
+      }
+
+      self.updateStatus(with: [
+        "currentTime": time.seconds
+      ])
+    }`,
+    `    timeToken = ref.addPeriodicTimeObserver(forInterval: interval, queue: nil) { [weak self] time in
+      guard let self else {
+        return
+      }
+
+      // retry installTap when tracks become ready
       if (self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0),
          self.audioProcessor?.isTapInstalled != true,
          self.isLoaded {
         self.installTap()
       }
-      self.updateStatus(with: [`
+
+      self.updateStatus(with: [
+        "currentTime": time.seconds
+      ])
+    }`,
+    "AudioPlayer.swift retry installTap in registerTimeObserver"
   );
-  fs.writeFileSync(playerSwiftPath, playerSwift, "utf8");
   console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (auto-retry installTap)");
 }
+
+if (!playerSwift.includes("isCurrentItemLocalFile")) {
+  playerSwift = mustReplace(
+    playerSwift,
+    `  func play(at rate: Float) {
+    ref.actionAtItemEnd = isLooping ? .advance : .pause
+    if isLooping {
+      enqueueNextLoopItem()
+    }
+    addPlaybackEndNotification()
+    registerTimeObserver()
+    ref.playImmediately(atRate: rate)
+
+    if isActiveForLockScreen {
+      MediaController.shared.updateNowPlayingInfo(for: self)
+    }
+  }`,
+    `  private var isCurrentItemLocalFile: Bool {
+    (ref.currentItem?.asset as? AVURLAsset)?.url.isFileURL == true
+  }
+
+  func play(at rate: Float) {
+    #if os(iOS)
+    try? AVAudioSession.sharedInstance().setActive(true)
+    #endif
+    ref.actionAtItemEnd = isLooping ? .advance : .pause
+    if isLooping {
+      enqueueNextLoopItem()
+    }
+    addPlaybackEndNotification()
+    registerTimeObserver()
+    if isCurrentItemLocalFile {
+      ref.playImmediately(atRate: rate)
+    } else {
+      ref.rate = rate
+    }
+
+    if isActiveForLockScreen {
+      MediaController.shared.updateNowPlayingInfo(for: self)
+    }
+  }`,
+    "AudioPlayer.swift play(at:) safe resume"
+  );
+  console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (play session & buffer safety)");
+}
+
+if (!playerSwift.includes("private func waitForItemReady")) {
+  playerSwift = mustReplace(
+    playerSwift,
+    `  func seekTo(seconds: Double, toleranceMillisBefore: Double? = nil, toleranceMillisAfter: Double? = nil) async {
+    let time = CMTime(seconds: seconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+    let toleranceBefore = toleranceMillisBefore.map {
+      CMTime(seconds: $0 / 1000.0, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+    } ?? CMTime.positiveInfinity
+    let toleranceAfter = toleranceMillisAfter.map {
+      CMTime(seconds: $0 / 1000.0, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+    } ?? CMTime.positiveInfinity
+
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      ref.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter) { [weak self] _ in
+        if let self {
+          self.updateStatus(with: [
+            "currentTime": self.currentTime
+          ])
+        }
+        continuation.resume()
+      }
+    }
+  }`,
+    `  private func waitForItemReady(_ item: AVPlayerItem, timeoutSeconds: Double = 5.0) async -> Bool {
+    if item.status == .readyToPlay {
+      return true
+    }
+    if item.status == .failed {
+      return false
+    }
+
+    return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+      let box = ItemReadyBox()
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.ref.currentItem === item else {
+          box.finish(false, with: continuation)
+          return
+        }
+        if item.status == .readyToPlay {
+          box.finish(true, with: continuation)
+          return
+        }
+        if item.status == .failed {
+          box.finish(false, with: continuation)
+          return
+        }
+        box.statusCancellable = item.publisher(for: \\.status)
+          .receive(on: DispatchQueue.main)
+          .filter { $0 == .readyToPlay || $0 == .failed }
+          .first()
+          .sink { status in
+            box.finish(status == .readyToPlay, with: continuation)
+          }
+        box.itemCancellable = self.ref.publisher(for: \\.currentItem)
+          .receive(on: DispatchQueue.main)
+          .filter { $0 !== item }
+          .first()
+          .sink { _ in
+            box.finish(false, with: continuation)
+          }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) {
+          box.finish(item.status == .readyToPlay, with: continuation)
+        }
+      }
+    }
+  }
+
+  func seekTo(seconds: Double, toleranceMillisBefore: Double? = nil, toleranceMillisAfter: Double? = nil) async {
+    guard let item = ref.currentItem else {
+      return
+    }
+
+    let wasPlayingBeforeSeek =
+      self.isPlaying ||
+      self.ref.rate > 0 ||
+      self.ref.timeControlStatus == .waitingToPlayAtSpecifiedRate
+
+    if item.status == .unknown {
+      let ready = await waitForItemReady(item)
+      guard ready, ref.currentItem === item else {
+        return
+      }
+    } else if item.status != .readyToPlay {
+      return
+    }
+
+    let itemDuration = item.duration.seconds
+    let clampedSeconds: Double
+    if itemDuration.isFinite && itemDuration > 0 {
+      clampedSeconds = min(max(0.0, seconds), max(0.0, itemDuration - 0.05))
+    } else {
+      clampedSeconds = max(0.0, seconds)
+    }
+
+    let isLocalFile = (item.asset as? AVURLAsset)?.url.isFileURL == true
+    let time = CMTime(seconds: clampedSeconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+    let defaultTolerance = isLocalFile ? CMTime.zero : CMTime(seconds: 0.5, preferredTimescale: 600)
+    let toleranceBefore = toleranceMillisBefore.map {
+      CMTime(seconds: $0 / 1000.0, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+    } ?? defaultTolerance
+    let toleranceAfter = toleranceMillisAfter.map {
+      CMTime(seconds: $0 / 1000.0, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
+    } ?? defaultTolerance
+
+    let shouldResumeAfterSeek =
+      wasPlayingBeforeSeek ||
+      self.isPlaying ||
+      self.ref.rate > 0 ||
+      self.ref.timeControlStatus == .waitingToPlayAtSpecifiedRate
+
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      DispatchQueue.main.async { [weak self] in
+        guard let self, self.ref.currentItem === item else {
+          continuation.resume()
+          return
+        }
+        item.cancelPendingSeeks()
+        self.ref.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter) { [weak self] finished in
+          DispatchQueue.main.async {
+            if let self {
+              if finished && shouldResumeAfterSeek {
+                self.play(at: self.effectiveRate)
+              }
+              self.updateStatus(with: [
+                "currentTime": self.currentTime
+              ])
+            }
+            continuation.resume()
+          }
+        }
+      }
+    }
+  }`,
+    "AudioPlayer.swift seekTo ready-wait & safe resume"
+  );
+  console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (ready-wait & safe seek)");
+}
+
+fs.writeFileSync(playerSwiftPath, playerSwift, "utf8");
 
 // 4. Patch AudioModule.swift to expose setAudioEffectMode at module level (before Class(AudioPlayer.self))
 const moduleSwiftPath = path.join(iosDir, "AudioModule.swift");
@@ -413,57 +812,84 @@ moduleSwift = moduleSwift.replace(
   "\n"
 );
 if (!moduleSwift.includes('Function("setAudioEffectMode")')) {
-  moduleSwift = moduleSwift.replace(
+  moduleSwift = mustReplace(
+    moduleSwift,
     "    Class(AudioPlayer.self) {",
     `    Function("setAudioEffectMode") { (mode: String) in
       AudioTapProcessor.setEffectMode(mode)
     }
 
-    Class(AudioPlayer.self) {`
+    Class(AudioPlayer.self) {`,
+    "AudioModule.swift setAudioEffectMode"
   );
   fs.writeFileSync(moduleSwiftPath, moduleSwift, "utf8");
   console.log("[patch-ios-audio-fx] Patched AudioModule.swift (module-level)");
 }
 
-// 5. Patch AudioUtils.swift for precise remote MP3/FLAC seeking
+// 5. Patch AudioUtils.swift: enable AVURLAssetPreferPreciseDurationAndTimingKey ONLY for local file:// URLs
+//    (avoids remote HTTP MP3 silent-decoder bug while giving exact sample-accurate local seek)
 const utilsSwiftPath = path.join(iosDir, "AudioUtils.swift");
 let utilsSwift = fs.readFileSync(utilsSwiftPath, "utf8");
-if (!utilsSwift.includes("AVURLAssetPreferPreciseDurationAndTimingKey")) {
-  utilsSwift = utilsSwift.replace(
+if (!utilsSwift.includes("if finalUrl.isFileURL")) {
+  utilsSwift = mustReplace(
+    utilsSwift,
     `    var options: [String: Any]?
     if let headers = source.headers {
       options = ["AVURLAssetHTTPHeaderFieldsKey": headers]
-    }`,
-    `    var options: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+    }
+
+    let asset = AVURLAsset(url: finalUrl, options: options)`,
+    `    var options: [String: Any] = [:]
+    if finalUrl.isFileURL {
+      options[AVURLAssetPreferPreciseDurationAndTimingKey] = true
+    }
     if let headers = source.headers {
       options["AVURLAssetHTTPHeaderFieldsKey"] = headers
-    }`
+    }
+
+    let asset = AVURLAsset(url: finalUrl, options: options.isEmpty ? nil : options)`,
+    "AudioUtils.swift local-only precise timing"
   );
   fs.writeFileSync(utilsSwiftPath, utilsSwift, "utf8");
-  console.log("[patch-ios-audio-fx] Patched AudioUtils.swift (precise seek timing)");
+  console.log("[patch-ios-audio-fx] Patched AudioUtils.swift (local-only precise timing)");
 }
 
-// 6. Patch AudioPlayer.swift seekTo to preserve playing state across seek
-let playerSeekSwift = fs.readFileSync(playerSwiftPath, "utf8");
-if (!playerSeekSwift.includes("let shouldResumeAfterSeek")) {
-  playerSeekSwift = playerSeekSwift.replace(
-    `    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-      ref.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter) { [weak self] _ in`,
-    `    let shouldResumeAfterSeek = self.isPlaying || self.ref.rate > 0
-    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-      ref.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter) { [weak self] finished in`
+// 6. Patch MediaController.swift: route Lock Screen scrub and +/-10s skip through AudioPlayer.seekTo()
+const mediaControllerPath = path.join(iosDir, "MediaController.swift");
+let mediaController = fs.readFileSync(mediaControllerPath, "utf8");
+if (!mediaController.includes("await player.seekTo(seconds: targetSeconds)")) {
+  mediaController = mustReplace(
+    mediaController,
+    `      let seekTime = CMTime(seconds: event.positionTime, preferredTimescale: 1)
+      player.ref.seek(to: seekTime)`,
+    `      let targetSeconds = max(0.0, event.positionTime)
+      Task {
+        await player.seekTo(seconds: targetSeconds)
+      }`,
+    "MediaController.swift changePlaybackPositionCommand"
   );
-  playerSeekSwift = playerSeekSwift.replace(
-    `      self.updateStatus(with: [
-            "currentTime": self.currentTime
-          ])`,
-    `      if finished && shouldResumeAfterSeek && self.ref.timeControlStatus != .playing {
-        self.play(at: self.effectiveRate)
-      }
-      self.updateStatus(with: [
-            "currentTime": self.currentTime
-          ])`
+  mediaController = mustReplace(
+    mediaController,
+    `      let currentTime = player.ref.currentTime()
+      let seekTime = currentTime + CMTime(seconds: event.interval, preferredTimescale: 1)
+      player.ref.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero)`,
+    `      let targetSeconds = max(0.0, player.currentTime + event.interval)
+      Task {
+        await player.seekTo(seconds: targetSeconds)
+      }`,
+    "MediaController.swift skipForwardCommand"
   );
-  fs.writeFileSync(playerSwiftPath, playerSeekSwift, "utf8");
-  console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (preserve playing on seek)");
+  mediaController = mustReplace(
+    mediaController,
+    `      let currentTime = player.ref.currentTime()
+      let seekTime = currentTime - CMTime(seconds: event.interval, preferredTimescale: 1)
+      player.ref.seek(to: seekTime, toleranceBefore: .zero, toleranceAfter: .zero)`,
+    `      let targetSeconds = max(0.0, player.currentTime - event.interval)
+      Task {
+        await player.seekTo(seconds: targetSeconds)
+      }`,
+    "MediaController.swift skipBackwardCommand"
+  );
+  fs.writeFileSync(mediaControllerPath, mediaController, "utf8");
+  console.log("[patch-ios-audio-fx] Patched MediaController.swift (safe lock screen seek)");
 }

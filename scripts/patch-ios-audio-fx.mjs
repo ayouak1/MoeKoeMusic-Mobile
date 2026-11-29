@@ -57,6 +57,8 @@ static atomic_int g_moekoeFxMode = MoeKoeFxOff;
 
 #define MOEK_REVERB_BUF_SIZE 16384
 #define MOEK_ITD_BUF_SIZE 128
+#define MOEK_FDN_BUF_SIZE 8192
+#define MOEK_AP_BUF_SIZE 1024
 
 typedef struct MoeKoeBiquad {
   float b0, b1, b2, a1, a2;
@@ -74,6 +76,15 @@ static inline float mkClamp(float v) {
 static inline float mkSoftLimit(float v) {
   if (!isfinite(v)) return 0.0f;
   return tanhf(v * 0.90f);
+}
+
+static inline float mkUnityLimit(float v) {
+  if (!isfinite(v)) return 0.0f;
+  float a = fabsf(v);
+  if (a <= 0.78f) return v;
+  float excess = a - 0.78f;
+  float limited = 0.78f + 0.20f * tanhf(excess / 0.20f);
+  return v < 0.0f ? -limited : limited;
 }
 
 static inline void mkResetBiquadState(MoeKoeBiquad *bq) {
@@ -193,6 +204,13 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
   float headShadowR;
   float revHpPrevL;
   float revHpPrevR;
+  float fdnBuf[4][MOEK_FDN_BUF_SIZE];
+  int fdnIdx[4];
+  float fdnLp[4];
+  float apBufL[2][MOEK_AP_BUF_SIZE];
+  float apBufR[2][MOEK_AP_BUF_SIZE];
+  int apIdxL[2];
+  int apIdxR[2];
   MoeKoeBiquad bassShelf;
   MoeKoeBiquad vocalPeak;
   MoeKoeBiquad crispAir;
@@ -279,6 +297,13 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
   context->headShadowR = 0.0f;
   context->revHpPrevL = 0.0f;
   context->revHpPrevR = 0.0f;
+  memset(context->fdnBuf, 0, sizeof(context->fdnBuf));
+  memset(context->fdnIdx, 0, sizeof(context->fdnIdx));
+  memset(context->fdnLp, 0, sizeof(context->fdnLp));
+  memset(context->apBufL, 0, sizeof(context->apBufL));
+  memset(context->apBufR, 0, sizeof(context->apBufR));
+  memset(context->apIdxL, 0, sizeof(context->apIdxL));
+  memset(context->apIdxR, 0, sizeof(context->apIdxR));
   memset(&context->bassShelf, 0, sizeof(MoeKoeBiquad));
   memset(&context->vocalPeak, 0, sizeof(MoeKoeBiquad));
   memset(&context->crispAir, 0, sizeof(MoeKoeBiquad));
@@ -305,6 +330,13 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
     context->headShadowR = 0.0f;
     context->revHpPrevL = 0.0f;
     context->revHpPrevR = 0.0f;
+    memset(context->fdnBuf, 0, sizeof(context->fdnBuf));
+    memset(context->fdnIdx, 0, sizeof(context->fdnIdx));
+    memset(context->fdnLp, 0, sizeof(context->fdnLp));
+    memset(context->apBufL, 0, sizeof(context->apBufL));
+    memset(context->apBufR, 0, sizeof(context->apBufR));
+    memset(context->apIdxL, 0, sizeof(context->apIdxL));
+    memset(context->apIdxR, 0, sizeof(context->apIdxR));
     mkResetBiquadState(&context->bassShelf);
     mkResetBiquadState(&context->vocalPeak);
     mkResetBiquadState(&context->crispAir);
@@ -350,6 +382,41 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
       if (d1 >= MOEK_REVERB_BUF_SIZE) d1 = MOEK_REVERB_BUF_SIZE - 1;
       if (d2 >= MOEK_REVERB_BUF_SIZE) d2 = MOEK_REVERB_BUF_SIZE - 1;
       if (d3 >= MOEK_REVERB_BUF_SIZE) d3 = MOEK_REVERB_BUF_SIZE - 1;
+      int er1L = (int)(sr * 0.0268);
+      int er1R = (int)(sr * 0.0281);
+      int er2L = (int)(sr * 0.0399);
+      int er2R = (int)(sr * 0.0417);
+      int er3L = (int)(sr * 0.0563);
+      int er3R = (int)(sr * 0.0591);
+      if (er1L >= MOEK_REVERB_BUF_SIZE) er1L = MOEK_REVERB_BUF_SIZE - 1;
+      if (er1R >= MOEK_REVERB_BUF_SIZE) er1R = MOEK_REVERB_BUF_SIZE - 1;
+      if (er2L >= MOEK_REVERB_BUF_SIZE) er2L = MOEK_REVERB_BUF_SIZE - 1;
+      if (er2R >= MOEK_REVERB_BUF_SIZE) er2R = MOEK_REVERB_BUF_SIZE - 1;
+      if (er3L >= MOEK_REVERB_BUF_SIZE) er3L = MOEK_REVERB_BUF_SIZE - 1;
+      if (er3R >= MOEK_REVERB_BUF_SIZE) er3R = MOEK_REVERB_BUF_SIZE - 1;
+      int fdnLen[4] = {
+        (int)(sr * 0.0313),
+        (int)(sr * 0.0379),
+        (int)(sr * 0.0467),
+        (int)(sr * 0.0571),
+      };
+      for (int k = 0; k < 4; k++) {
+        if (fdnLen[k] < 64) fdnLen[k] = 64;
+        if (fdnLen[k] >= MOEK_FDN_BUF_SIZE) fdnLen[k] = MOEK_FDN_BUF_SIZE - 1;
+        if (context->fdnIdx[k] < 0 || context->fdnIdx[k] >= fdnLen[k]) {
+          context->fdnIdx[k] = 0;
+        }
+      }
+      int apLenL[2] = { (int)(sr * 0.0047), (int)(sr * 0.0083) };
+      int apLenR[2] = { (int)(sr * 0.0053), (int)(sr * 0.0091) };
+      for (int s = 0; s < 2; s++) {
+        if (apLenL[s] < 16) apLenL[s] = 16;
+        if (apLenL[s] >= MOEK_AP_BUF_SIZE) apLenL[s] = MOEK_AP_BUF_SIZE - 1;
+        if (apLenR[s] < 16) apLenR[s] = 16;
+        if (apLenR[s] >= MOEK_AP_BUF_SIZE) apLenR[s] = MOEK_AP_BUF_SIZE - 1;
+        if (context->apIdxL[s] < 0 || context->apIdxL[s] >= apLenL[s]) context->apIdxL[s] = 0;
+        if (context->apIdxR[s] < 0 || context->apIdxR[s] >= apLenR[s]) context->apIdxR[s] = 0;
+      }
 
       for (CMItemCount i = 0; i < framesToProcess; i++) {
         int idx = (int)i * stride;
@@ -425,14 +492,79 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
           l = mkSoftLimit(l * 0.88f);
           r = mkSoftLimit(r * 0.88f);
         } else if (fxMode == MoeKoeFxStereo) {
-          // LX-style crisp Stereo: zero delay/comb-filter, clean M/S widening + 6kHz crisp air boost
+          // LX-style crisp Stereo (calibrated to s3_r1_bd: 26.8ms pre-delay, 2-stage all-pass diffusion,
+          // crisp early reflections, 4-line Hadamard FDN ~0.68s RT60, wet/dry ~0.42, zero L-R correlation)
+          int e1L = (wIdx - er1L + MOEK_REVERB_BUF_SIZE) & (MOEK_REVERB_BUF_SIZE - 1);
+          int e1R = (wIdx - er1R + MOEK_REVERB_BUF_SIZE) & (MOEK_REVERB_BUF_SIZE - 1);
+          int e2L = (wIdx - er2L + MOEK_REVERB_BUF_SIZE) & (MOEK_REVERB_BUF_SIZE - 1);
+          int e2R = (wIdx - er2R + MOEK_REVERB_BUF_SIZE) & (MOEK_REVERB_BUF_SIZE - 1);
+          int e3L = (wIdx - er3L + MOEK_REVERB_BUF_SIZE) & (MOEK_REVERB_BUF_SIZE - 1);
+          int e3R = (wIdx - er3R + MOEK_REVERB_BUF_SIZE) & (MOEK_REVERB_BUF_SIZE - 1);
+
+          float dL = context->delayL[e1L];
+          for (int s = 0; s < 2; s++) {
+            int ai = context->apIdxL[s];
+            float bufOut = context->apBufL[s][ai];
+            float apIn = dL + 0.52f * bufOut;
+            context->apBufL[s][ai] = mkClamp(apIn);
+            dL = bufOut - 0.52f * apIn;
+            int nextAi = ai + 1;
+            context->apIdxL[s] = nextAi >= apLenL[s] ? 0 : nextAi;
+          }
+          float dR = context->delayR[e1R];
+          for (int s = 0; s < 2; s++) {
+            int ai = context->apIdxR[s];
+            float bufOut = context->apBufR[s][ai];
+            float apIn = dR + 0.52f * bufOut;
+            context->apBufR[s][ai] = mkClamp(apIn);
+            dR = bufOut - 0.52f * apIn;
+            int nextAi = ai + 1;
+            context->apIdxR[s] = nextAi >= apLenR[s] ? 0 : nextAi;
+          }
+
+          float erL = 0.50f * dL - 0.36f * context->delayR[e2L] + 0.24f * context->delayL[e3L];
+          float erR = 0.50f * dR + 0.36f * context->delayL[e2R] - 0.24f * context->delayR[e3R];
+
+          float f0 = context->fdnBuf[0][context->fdnIdx[0]];
+          float f1 = context->fdnBuf[1][context->fdnIdx[1]];
+          float f2 = context->fdnBuf[2][context->fdnIdx[2]];
+          float f3 = context->fdnBuf[3][context->fdnIdx[3]];
+          context->fdnLp[0] += 0.74f * (f0 - context->fdnLp[0]); f0 = context->fdnLp[0];
+          context->fdnLp[1] += 0.74f * (f1 - context->fdnLp[1]); f1 = context->fdnLp[1];
+          context->fdnLp[2] += 0.74f * (f2 - context->fdnLp[2]); f2 = context->fdnLp[2];
+          context->fdnLp[3] += 0.74f * (f3 - context->fdnLp[3]); f3 = context->fdnLp[3];
+
+          const float hGain = 0.425f;
+          float t0 = (f0 + f1 + f2 + f3) * hGain;
+          float t1 = (f0 - f1 + f2 - f3) * hGain;
+          float t2 = (f0 + f1 - f2 - f3) * hGain;
+          float t3 = (f0 - f1 - f2 + f3) * hGain;
+
+          context->fdnBuf[0][context->fdnIdx[0]] = mkClamp(t0 + dL * 0.58f);
+          context->fdnBuf[1][context->fdnIdx[1]] = mkClamp(t1 + dR * 0.58f);
+          context->fdnBuf[2][context->fdnIdx[2]] = mkClamp(t2 - dL * 0.58f);
+          context->fdnBuf[3][context->fdnIdx[3]] = mkClamp(t3 + dR * 0.58f);
+          for (int k = 0; k < 4; k++) {
+            int nextIdx = context->fdnIdx[k] + 1;
+            context->fdnIdx[k] = nextIdx >= fdnLen[k] ? 0 : nextIdx;
+          }
+
+          float tailL = 0.45f * (f0 - f2) + 0.26f * (f1 + f3);
+          float tailR = 0.45f * (f1 + f3) - 0.26f * (f0 - f2);
+
           float mid = (l + r) * 0.5f;
           float side = (l - r) * 0.5f;
-          l = mid + side * 1.55f;
-          r = mid - side * 1.55f;
+          float dryL = mid + side * 1.50f;
+          float dryR = mid - side * 1.50f;
+
+          float wetL = erL * 0.42f + tailL * 0.80f;
+          float wetR = erR * 0.42f + tailR * 0.80f;
+
+          l = dryL + wetL;
+          r = dryR + wetR;
           mkProcessBiquad(&context->crispAir, &l, &r);
-          l = mkSoftLimit(l * 0.88f);
-          r = mkSoftLimit(r * 0.88f);
+          l = mkUnityLimit(l * 0.96f);
+          r = mkUnityLimit(r * 0.96f);
         } else if (fxMode == MoeKoeFxBass) {
           l *= 0.76f;
           r *= 0.76f;

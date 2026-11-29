@@ -26,8 +26,8 @@ function getCacheDir(): Directory {
 
 function inferExtension(quality: AudioQuality, remoteUri: string): string {
   const cleanPath = remoteUri.split(/[?#]/, 1)[0]?.toLowerCase() ?? '';
-  if (quality === 'flac' || cleanPath.endsWith('.flac')) {
-    return 'flac';
+  if (cleanPath.endsWith('.mp3')) {
+    return 'mp3';
   }
   if (cleanPath.endsWith('.m4a')) {
     return 'm4a';
@@ -35,7 +35,10 @@ function inferExtension(quality: AudioQuality, remoteUri: string): string {
   if (cleanPath.endsWith('.aac')) {
     return 'aac';
   }
-  return 'mp3';
+  if (cleanPath.endsWith('.flac')) {
+    return 'flac';
+  }
+  return quality === 'flac' ? 'flac' : 'mp3';
 }
 
 function buildFilename(hash: string, quality: AudioQuality, remoteUri: string): string {
@@ -57,6 +60,9 @@ function readValidFileSize(file: File): number {
     return 0;
   }
   try {
+    if (typeof file.size === 'number' && file.size > 0) {
+      return file.size;
+    }
     const info = file.info();
     return typeof info.size === 'number' ? info.size : 0;
   } catch {
@@ -257,11 +263,26 @@ export function prefetchStreamCache(
   task = (async (): Promise<string | null> => {
     try {
       const target = new File(getCacheDir(), filename);
-      const downloaded = await File.downloadFileAsync(remoteUri, target, {
-        idempotent: true,
-        ...(controller ? { signal: controller.signal } : {}),
-      });
+      let downloaded: File;
+      try {
+        downloaded = await File.downloadFileAsync(remoteUri, target, {
+          idempotent: true,
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+      } catch (err) {
+        if (!controller || controller.signal.aborted) {
+          throw err;
+        }
+        downloaded = await File.downloadFileAsync(remoteUri, target, { idempotent: true });
+      }
       if (controller?.signal.aborted) {
+        try {
+          if (downloaded.exists) {
+            downloaded.delete();
+          }
+        } catch {
+          // ignore
+        }
         return null;
       }
       const size = readValidFileSize(downloaded);

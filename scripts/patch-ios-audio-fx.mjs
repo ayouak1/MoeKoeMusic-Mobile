@@ -225,11 +225,40 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
   impl = mustReplace(
     impl,
     `  AVAssetTrack *track = _player.currentItem.tracks.firstObject.assetTrack;`,
-    `  AVAssetTrack *track = _player.currentItem.tracks.firstObject.assetTrack;
+    `  AVAssetTrack *track = nil;
+  for (AVPlayerItemTrack *itemTrack in _player.currentItem.tracks) {
+    if (itemTrack.assetTrack && [itemTrack.assetTrack.mediaType isEqualToString:AVMediaTypeAudio]) {
+      track = itemTrack.assetTrack;
+      break;
+    }
+  }
   if (!track) {
     track = [_player.currentItem.asset tracksWithMediaType:AVMediaTypeAudio].firstObject;
   }`,
-    "AudioTapProcessor.m fallback audio track"
+    "AudioTapProcessor.m audio track filter"
+  );
+
+  impl = mustReplace(
+    impl,
+    `  OSStatus status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, NULL, numberFramesOut);
+  if (status != noErr) {
+    return;
+  }`,
+    `  OSStatus status = MTAudioProcessingTapGetSourceAudio(tap, numberFrames, bufferListInOut, flagsOut, NULL, numberFramesOut);
+  if (status != noErr) {
+    if (bufferListInOut) {
+      for (UInt32 b = 0; b < bufferListInOut->mNumberBuffers; b++) {
+        if (bufferListInOut->mBuffers[b].mData && bufferListInOut->mBuffers[b].mDataByteSize > 0) {
+          memset(bufferListInOut->mBuffers[b].mData, 0, bufferListInOut->mBuffers[b].mDataByteSize);
+        }
+      }
+    }
+    if (numberFramesOut) {
+      *numberFramesOut = 0;
+    }
+    return;
+  }`,
+    "AudioTapProcessor.m safe source error zeroing"
   );
 
   impl = mustReplace(
@@ -437,7 +466,11 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
 
   impl = mustReplace(
     impl,
-    `    if (_audioProcessingTap) {
+    `  if (_isTapInstalled && !_isInvalidated) {
+    [_player.currentItem setAudioMix:nil];
+    _isTapInstalled = NO;
+    
+    if (_audioProcessingTap) {
       AVAudioTapProcessorContext *context = (AVAudioTapProcessorContext *)MTAudioProcessingTapGetStorage(_audioProcessingTap);
       if (context) {
         context->isValid = NO;
@@ -445,39 +478,79 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
       }
     }
     
-    _audioProcessingTap = NULL;`,
-    `    if (_audioProcessingTap) {
-      AVAudioTapProcessorContext *context = (AVAudioTapProcessorContext *)MTAudioProcessingTapGetStorage(_audioProcessingTap);
+    _audioProcessingTap = NULL;
+  }
+  
+  os_unfair_lock_unlock(&_lock);`,
+    `  BOOL wasInstalled = NO;
+  MTAudioProcessingTapRef tapToRelease = NULL;
+  if (_isTapInstalled && !_isInvalidated) {
+    wasInstalled = YES;
+    _isTapInstalled = NO;
+    tapToRelease = _audioProcessingTap;
+    _audioProcessingTap = NULL;
+    if (tapToRelease) {
+      AVAudioTapProcessorContext *context = (AVAudioTapProcessorContext *)MTAudioProcessingTapGetStorage(tapToRelease);
       if (context) {
         context->isValid = NO;
         context->self = NULL;
       }
-      CFRelease(_audioProcessingTap);
-      _audioProcessingTap = NULL;
-    }`,
-    "AudioTapProcessor.m uninstallTap CFRelease"
+    }
+  }
+  
+  os_unfair_lock_unlock(&_lock);
+
+  if (wasInstalled) {
+    [_player.currentItem setAudioMix:nil];
+  }
+  if (tapToRelease) {
+    CFRelease(tapToRelease);
+  }`,
+    "AudioTapProcessor.m uninstallTap unlock-first"
   );
 
   impl = mustReplace(
     impl,
-    `    if (_audioProcessingTap) {
+    `  if (_isTapInstalled) {
+    [_player.currentItem setAudioMix:nil];
+    _isTapInstalled = NO;
+    
+    if (_audioProcessingTap) {
       AVAudioTapProcessorContext *context = (AVAudioTapProcessorContext *)MTAudioProcessingTapGetStorage(_audioProcessingTap);
       if (context) {
         context->isValid = NO;
         context->self = NULL;
       }
     }
-    _audioProcessingTap = NULL;`,
-    `    if (_audioProcessingTap) {
-      AVAudioTapProcessorContext *context = (AVAudioTapProcessorContext *)MTAudioProcessingTapGetStorage(_audioProcessingTap);
+    _audioProcessingTap = NULL;
+  }
+  
+  os_unfair_lock_unlock(&_lock);`,
+    `  BOOL wasInstalled = NO;
+  MTAudioProcessingTapRef tapToRelease = NULL;
+  if (_isTapInstalled) {
+    wasInstalled = YES;
+    _isTapInstalled = NO;
+    tapToRelease = _audioProcessingTap;
+    _audioProcessingTap = NULL;
+    if (tapToRelease) {
+      AVAudioTapProcessorContext *context = (AVAudioTapProcessorContext *)MTAudioProcessingTapGetStorage(tapToRelease);
       if (context) {
         context->isValid = NO;
         context->self = NULL;
       }
-      CFRelease(_audioProcessingTap);
-      _audioProcessingTap = NULL;
-    }`,
-    "AudioTapProcessor.m invalidate CFRelease"
+    }
+  }
+  
+  os_unfair_lock_unlock(&_lock);
+
+  if (wasInstalled) {
+    [_player.currentItem setAudioMix:nil];
+  }
+  if (tapToRelease) {
+    CFRelease(tapToRelease);
+  }`,
+    "AudioTapProcessor.m invalidate unlock-first"
   );
 
   impl = mustReplace(
@@ -495,10 +568,10 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
 
 // 3. Patch AudioPlayer.swift:
 //    - Import AVFoundation explicitly
-//    - Skip JS sample bridge when DSP FX is active
-//    - Retry installTap() in periodic timeObserver when tracks finish loading
-//    - Activate AVAudioSession & respect buffering in play(at:)
-//    - Wait for readyToPlay, use safe tolerances, and preserve playback on seekTo()
+//    - Serialize all AVPlayer / audioMix / AudioTap mutations onto DispatchQueue.main via onMainSync
+//    - Add .receive(on: DispatchQueue.main) + !isSeeking guards on KVO sinks & periodic time observer
+//    - Always use ref.rate = rate (never playImmediately) so decoder & tap prime before clock runs
+//    - Detach tap + pause before seeking, then install fresh tap & resume playback after seek finishes
 const playerSwiftPath = path.join(iosDir, "AudioPlayer.swift");
 let playerSwift = fs.readFileSync(playerSwiftPath, "utf8");
 
@@ -542,37 +615,26 @@ private final class ItemReadyBox: @unchecked Sendable {
   );
 }
 
-if (!playerSwift.includes("private let tapLock = NSLock()")) {
+if (!playerSwift.includes("private func onMainSync")) {
   playerSwift = mustReplace(
     playerSwift,
     `  private var audioProcessor: AudioTapProcessor?
   private var tapInstalled = false
   private var shouldInstallAudioTap = false`,
-    `  private let tapLock = NSLock()
-  private var audioProcessor: AudioTapProcessor?
+    `  private var audioProcessor: AudioTapProcessor?
   private var tapInstalled = false
-  private var shouldInstallAudioTap = false`,
-    "AudioPlayer.swift tapLock property"
-  );
-  playerSwift = mustReplace(
-    playerSwift,
-    `  private func installTap() {
-    guard isLoaded else {`,
-    `  private func installTap() {
-    tapLock.lock()
-    defer { tapLock.unlock() }
-    guard isLoaded else {`,
-    "AudioPlayer.swift installTap lock"
-  );
-  playerSwift = mustReplace(
-    playerSwift,
-    `  private func uninstallTap() {
-    tapInstalled = false`,
-    `  private func uninstallTap() {
-    tapLock.lock()
-    defer { tapLock.unlock() }
-    tapInstalled = false`,
-    "AudioPlayer.swift uninstallTap lock"
+  private var shouldInstallAudioTap = false
+  private var isSeeking = false
+  private var seekGeneration = 0
+  private var shouldResumeAfterPendingSeek = false
+
+  private func onMainSync<T>(_ work: () -> T) -> T {
+    if Thread.isMainThread {
+      return work()
+    }
+    return DispatchQueue.main.sync(execute: work)
+  }`,
+    "AudioPlayer.swift seek state & onMainSync"
   );
 }
 
@@ -604,7 +666,8 @@ if (!playerSwift.includes("retry installTap when tracks become ready")) {
       }
 
       // retry installTap when tracks become ready
-      if (self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0),
+      if !self.isSeeking,
+         (self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0),
          self.audioProcessor?.isTapInstalled != true,
          self.isLoaded {
         self.installTap()
@@ -619,7 +682,7 @@ if (!playerSwift.includes("retry installTap when tracks become ready")) {
   console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (auto-retry installTap)");
 }
 
-if (!playerSwift.includes("isCurrentItemLocalFile")) {
+if (!playerSwift.includes("shouldResumeAfterPendingSeek = true")) {
   playerSwift = mustReplace(
     playerSwift,
     `  func play(at rate: Float) {
@@ -634,34 +697,412 @@ if (!playerSwift.includes("isCurrentItemLocalFile")) {
     if isActiveForLockScreen {
       MediaController.shared.updateNowPlayingInfo(for: self)
     }
-  }`,
-    `  private var isCurrentItemLocalFile: Bool {
-    (ref.currentItem?.asset as? AVURLAsset)?.url.isFileURL == true
   }
 
-  func play(at rate: Float) {
-    #if os(iOS)
-    try? AVAudioSession.sharedInstance().setActive(true)
-    #endif
-    ref.actionAtItemEnd = isLooping ? .advance : .pause
-    if isLooping {
-      enqueueNextLoopItem()
+  func setSamplingEnabled(enabled: Bool) {
+    if samplingEnabled == enabled {
+      return
     }
-    addPlaybackEndNotification()
-    registerTimeObserver()
-    if isCurrentItemLocalFile {
-      ref.playImmediately(atRate: rate)
+    samplingEnabled = enabled
+    if enabled {
+      if isLoaded {
+        installTap()
+      } else {
+        shouldInstallAudioTap = true
+      }
     } else {
-      ref.rate = rate
-    }
-
-    if isActiveForLockScreen {
-      MediaController.shared.updateNowPlayingInfo(for: self)
+      uninstallTap()
+      shouldInstallAudioTap = false
     }
   }`,
-    "AudioPlayer.swift play(at:) safe resume"
+    `  func play(at rate: Float) {
+    onMainSync {
+      #if os(iOS)
+      try? AVAudioSession.sharedInstance().setActive(true)
+      #endif
+      if self.isSeeking {
+        self.shouldResumeAfterPendingSeek = true
+        return
+      }
+      self.ref.actionAtItemEnd = self.isLooping ? .advance : .pause
+      if self.isLooping {
+        self.enqueueNextLoopItem()
+      }
+      self.addPlaybackEndNotification()
+      self.registerTimeObserver()
+      self.ref.rate = rate
+
+      if self.isActiveForLockScreen {
+        MediaController.shared.updateNowPlayingInfo(for: self)
+      }
+    }
+  }
+
+  func setSamplingEnabled(enabled: Bool) {
+    onMainSync {
+      if self.samplingEnabled == enabled {
+        return
+      }
+      self.samplingEnabled = enabled
+      if enabled {
+        if self.isLoaded && !self.isSeeking {
+          self.installTap()
+        } else {
+          self.shouldInstallAudioTap = true
+        }
+      } else {
+        if AudioTapProcessor.currentEffectMode() == 0 {
+          self.uninstallTap()
+        }
+        self.shouldInstallAudioTap = false
+      }
+    }
+  }`,
+    "AudioPlayer.swift play(at:) & setSamplingEnabled main-thread safe"
   );
-  console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (play session & buffer safety)");
+  console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (play & setSamplingEnabled)");
+}
+
+if (!playerSwift.includes(".receive(on: DispatchQueue.main)")) {
+  playerSwift = mustReplace(
+    playerSwift,
+    `  private func setupPublisher() {
+    ref.publisher(for: \\.currentItem?.status)
+      .sink { [weak self] status in
+        guard let self, let status else {
+          return
+        }
+        if status == .readyToPlay {
+          self.updateStatus(with: [
+            "isLoaded": true
+          ])
+          if self.isLooping {
+            self.enqueueNextLoopItem()
+          }
+          if shouldInstallAudioTap || samplingEnabled {
+            installTap()
+            shouldInstallAudioTap = false
+          }
+        }
+        if status == .failed {
+          self.updateStatus(with: [
+            "error": self.ref.currentItem?.error?.localizedDescription ?? "Unknown error"
+          ])
+        }
+      }
+      .store(in: &cancellables)
+
+    ref.publisher(for: \\.currentItem)
+      .sink { [weak self] _ in
+        guard let self else {
+          return
+        }
+        if self.isLooping {
+          self.enqueueNextLoopItem()
+          self.addPlaybackEndNotification()
+        }
+        if self.samplingEnabled && self.isLoaded {
+          self.uninstallTap()
+          self.installTap()
+        }
+      }
+      .store(in: &cancellables)
+  }`,
+    `  private func setupPublisher() {
+    ref.publisher(for: \\.currentItem?.status)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] status in
+        guard let self, let status else {
+          return
+        }
+        if status == .readyToPlay {
+          self.updateStatus(with: [
+            "isLoaded": true
+          ])
+          if self.isLooping {
+            self.enqueueNextLoopItem()
+          }
+          if !self.isSeeking,
+             (self.shouldInstallAudioTap || self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0) {
+            self.installTap()
+            self.shouldInstallAudioTap = false
+          }
+        }
+        if status == .failed {
+          self.updateStatus(with: [
+            "error": self.ref.currentItem?.error?.localizedDescription ?? "Unknown error"
+          ])
+        }
+      }
+      .store(in: &cancellables)
+
+    ref.publisher(for: \\.currentItem)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in
+        guard let self else {
+          return
+        }
+        if self.isLooping {
+          self.enqueueNextLoopItem()
+          self.addPlaybackEndNotification()
+        }
+        if !self.isSeeking,
+           self.isLoaded,
+           self.audioProcessor?.isTapInstalled != true,
+           (self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0) {
+          self.installTap()
+        }
+      }
+      .store(in: &cancellables)
+  }`,
+    "AudioPlayer.swift setupPublisher main-thread"
+  );
+  console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (setupPublisher)");
+}
+
+if (!playerSwift.includes("self.seekGeneration += 1")) {
+  playerSwift = mustReplace(
+    playerSwift,
+    `  func replaceWithPreloadedItem(_ item: AVPlayerItem?) {
+    let wasPlaying = ref.timeControlStatus == .playing
+    let wasSamplingEnabled = samplingEnabled
+    removeQueuedLoopItems()
+    ref.pause()
+
+    if samplingEnabled {
+      uninstallTap()
+    }
+    replacePlayerItem(with: item)
+
+    if wasSamplingEnabled {
+      shouldInstallAudioTap = true
+    }
+
+    if wasPlaying {
+      play(at: effectiveRate)
+    }
+  }
+
+  func replaceCurrentSource(source: AudioSource) {
+    self.source = source
+    let wasPlaying = ref.timeControlStatus == .playing
+    let wasSamplingEnabled = samplingEnabled
+    removeQueuedLoopItems()
+    ref.pause()
+
+    if samplingEnabled {
+      uninstallTap()
+    }
+    let item = AudioUtils.createAVPlayerItem(from: source)
+    replacePlayerItem(with: item)
+
+    if wasSamplingEnabled {
+      shouldInstallAudioTap = true
+    }
+
+    if wasPlaying {
+      onReady { [weak self] in
+        guard let self else { return }
+        self.play(at: self.effectiveRate)
+      }
+    }
+  }`,
+    `  func replaceWithPreloadedItem(_ item: AVPlayerItem?) {
+    onMainSync {
+      self.seekGeneration += 1
+      self.isSeeking = false
+      self.shouldResumeAfterPendingSeek = false
+      let wasPlaying = self.ref.timeControlStatus == .playing
+      let wantsTap = self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0
+      self.removeQueuedLoopItems()
+      self.ref.pause()
+
+      if wantsTap || self.audioProcessor?.isTapInstalled == true {
+        self.uninstallTap()
+      }
+      self.replacePlayerItem(with: item)
+
+      if wantsTap {
+        self.shouldInstallAudioTap = true
+      }
+
+      if wasPlaying {
+        self.play(at: self.effectiveRate)
+      }
+    }
+  }
+
+  func replaceCurrentSource(source: AudioSource) {
+    onMainSync {
+      self.source = source
+      self.seekGeneration += 1
+      self.isSeeking = false
+      self.shouldResumeAfterPendingSeek = false
+      let wasPlaying = self.ref.timeControlStatus == .playing
+      let wantsTap = self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0
+      self.removeQueuedLoopItems()
+      self.ref.pause()
+
+      if wantsTap || self.audioProcessor?.isTapInstalled == true {
+        self.uninstallTap()
+      }
+      let item = AudioUtils.createAVPlayerItem(from: source)
+      self.replacePlayerItem(with: item)
+
+      if wantsTap {
+        self.shouldInstallAudioTap = true
+      }
+
+      if wasPlaying {
+        self.onReady { [weak self] in
+          guard let self else { return }
+          self.play(at: self.effectiveRate)
+        }
+      }
+    }
+  }`,
+    "AudioPlayer.swift replace methods"
+  );
+  playerSwift = mustReplace(
+    playerSwift,
+    `  private func teardownPlayer() {
+    removeQueuedLoopItems()
+    if samplingEnabled {
+      uninstallTap()
+    }
+    if let timeToken {
+      ref.removeTimeObserver(timeToken)
+      self.timeToken = nil
+    }
+    if let endObserver {
+      NotificationCenter.default.removeObserver(endObserver)
+      self.endObserver = nil
+    }
+    cancellables.removeAll()
+    ref.pause()
+  }`,
+    `  private func teardownPlayer() {
+    onMainSync {
+      self.seekGeneration += 1
+      self.isSeeking = false
+      self.shouldResumeAfterPendingSeek = false
+      self.removeQueuedLoopItems()
+      if self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0 || self.audioProcessor?.isTapInstalled == true {
+        self.uninstallTap()
+      }
+      if let timeToken = self.timeToken {
+        self.ref.removeTimeObserver(timeToken)
+        self.timeToken = nil
+      }
+      if let endObserver = self.endObserver {
+        NotificationCenter.default.removeObserver(endObserver)
+        self.endObserver = nil
+      }
+      self.cancellables.removeAll()
+      self.ref.pause()
+    }
+  }`,
+    "AudioPlayer.swift teardownPlayer"
+  );
+  playerSwift = mustReplace(
+    playerSwift,
+    `  private func installTap() {
+    guard isLoaded else {
+      shouldInstallAudioTap = true
+      return
+    }
+
+    guard audioProcessor?.isTapInstalled != true else {
+      tapInstalled = true
+      return
+    }
+
+    if let audioProcessor {
+      audioProcessor.invalidate()
+    }
+
+    audioProcessor = AudioTapProcessor(player: ref)
+    let success = audioProcessor?.installTap() ?? false
+    tapInstalled = success`,
+    `  private func installTap() {
+    onMainSync {
+      guard self.isLoaded else {
+        self.shouldInstallAudioTap = true
+        return
+      }
+
+      guard self.audioProcessor?.isTapInstalled != true else {
+        self.tapInstalled = true
+        return
+      }
+
+      if let audioProcessor = self.audioProcessor {
+        audioProcessor.invalidate()
+      }
+
+      self.audioProcessor = AudioTapProcessor(player: self.ref)
+      let success = self.audioProcessor?.installTap() ?? false
+      self.tapInstalled = success`,
+    "AudioPlayer.swift installTap onMainSync start"
+  );
+  playerSwift = mustReplace(
+    playerSwift,
+    `        self.emit(event: AudioConstants.audioSample, payload: [
+          "channels": channels,
+          "timestamp": timestamp
+        ])
+      }
+    }
+  }
+
+  private func uninstallTap() {
+    tapInstalled = false
+    audioProcessor?.uninstallTap()
+    audioProcessor?.sampleBufferCallback = nil
+  }`,
+    `        self.emit(event: AudioConstants.audioSample, payload: [
+          "channels": channels,
+          "timestamp": timestamp
+        ])
+        }
+      }
+    }
+  }
+
+  private func uninstallTap() {
+    onMainSync {
+      self.tapInstalled = false
+      self.audioProcessor?.uninstallTap()
+      self.audioProcessor?.sampleBufferCallback = nil
+      self.ref.currentItem?.audioMix = nil
+    }
+  }`,
+    "AudioPlayer.swift installTap/uninstallTap onMainSync"
+  );
+  playerSwift = mustReplace(
+    playerSwift,
+    `  func pause() {
+    ref.pause()
+  }
+
+  func resumePlayback() {
+    ref.play()
+  }`,
+    `  func pause() {
+    onMainSync {
+      self.shouldResumeAfterPendingSeek = false
+      self.ref.pause()
+    }
+  }
+
+  func resumePlayback() {
+    onMainSync {
+      self.ref.play()
+    }
+  }`,
+    "AudioPlayer.swift pause & resumePlayback onMainSync"
+  );
+  console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (main-thread serialization)");
 }
 
 if (!playerSwift.includes("private func waitForItemReady")) {
@@ -688,10 +1129,11 @@ if (!playerSwift.includes("private func waitForItemReady")) {
     }
   }`,
     `  private func waitForItemReady(_ item: AVPlayerItem, timeoutSeconds: Double = 5.0) async -> Bool {
-    if item.status == .readyToPlay {
+    let initialStatus = onMainSync { item.status }
+    if initialStatus == .readyToPlay {
       return true
     }
-    if item.status == .failed {
+    if initialStatus == .failed {
       return false
     }
 
@@ -732,25 +1174,23 @@ if (!playerSwift.includes("private func waitForItemReady")) {
   }
 
   func seekTo(seconds: Double, toleranceMillisBefore: Double? = nil, toleranceMillisAfter: Double? = nil) async {
-    guard let item = ref.currentItem else {
+    guard let item = onMainSync({ self.ref.currentItem }) else {
       return
     }
 
-    let wasPlayingBeforeSeek =
-      self.isPlaying ||
-      self.ref.rate > 0 ||
-      self.ref.timeControlStatus == .waitingToPlayAtSpecifiedRate
-
-    if item.status == .unknown {
+    let initialStatus = onMainSync { item.status }
+    if initialStatus == .unknown {
       let ready = await waitForItemReady(item)
-      guard ready, ref.currentItem === item else {
+      guard ready, onMainSync({ self.ref.currentItem === item }) else {
         return
       }
-    } else if item.status != .readyToPlay {
+    } else if initialStatus != .readyToPlay {
       return
     }
 
-    let itemDuration = item.duration.seconds
+    let (itemDuration, isLocalFile) = onMainSync {
+      (item.duration.seconds, (item.asset as? AVURLAsset)?.url.isFileURL == true)
+    }
     let clampedSeconds: Double
     if itemDuration.isFinite && itemDuration > 0 {
       clampedSeconds = min(max(0.0, seconds), max(0.0, itemDuration - 0.05))
@@ -758,9 +1198,8 @@ if (!playerSwift.includes("private func waitForItemReady")) {
       clampedSeconds = max(0.0, seconds)
     }
 
-    let isLocalFile = (item.asset as? AVURLAsset)?.url.isFileURL == true
     let time = CMTime(seconds: clampedSeconds, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
-    let defaultTolerance = isLocalFile ? CMTime.zero : CMTime(seconds: 0.5, preferredTimescale: 600)
+    let defaultTolerance = isLocalFile ? CMTime(seconds: 0.05, preferredTimescale: 600) : CMTime(seconds: 0.5, preferredTimescale: 600)
     let toleranceBefore = toleranceMillisBefore.map {
       CMTime(seconds: $0 / 1000.0, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
     } ?? defaultTolerance
@@ -768,38 +1207,59 @@ if (!playerSwift.includes("private func waitForItemReady")) {
       CMTime(seconds: $0 / 1000.0, preferredTimescale: CMTimeScale(NSEC_PER_SEC))
     } ?? defaultTolerance
 
-    let shouldResumeAfterSeek =
-      wasPlayingBeforeSeek ||
-      self.isPlaying ||
-      self.ref.rate > 0 ||
-      self.ref.timeControlStatus == .waitingToPlayAtSpecifiedRate
-
     await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
       DispatchQueue.main.async { [weak self] in
         guard let self, self.ref.currentItem === item else {
           continuation.resume()
           return
         }
+        if !self.isSeeking {
+          self.shouldResumeAfterPendingSeek =
+            self.isPlaying ||
+            self.ref.rate > 0 ||
+            self.ref.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        }
+        self.seekGeneration += 1
+        let mySeekGen = self.seekGeneration
+        self.isSeeking = true
+
+        let wantsTap = self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0
+        self.ref.pause()
+        if self.audioProcessor?.isTapInstalled == true || item.audioMix != nil {
+          self.uninstallTap()
+          item.audioMix = nil
+        }
         item.cancelPendingSeeks()
+
         self.ref.seek(to: time, toleranceBefore: toleranceBefore, toleranceAfter: toleranceAfter) { [weak self] finished in
           DispatchQueue.main.async {
-            if let self {
-              if finished && shouldResumeAfterSeek {
+            guard let self, mySeekGen == self.seekGeneration else {
+              continuation.resume()
+              return
+            }
+            self.isSeeking = false
+            let resume = self.shouldResumeAfterPendingSeek
+            self.shouldResumeAfterPendingSeek = false
+            if finished && self.ref.currentItem === item {
+              if wantsTap {
+                self.installTap()
+              }
+              if resume {
                 self.play(at: self.effectiveRate)
               }
-              self.updateStatus(with: [
-                "currentTime": self.currentTime
-              ])
             }
+            self.updateStatus(with: [
+              "currentTime": self.currentTime
+            ])
             continuation.resume()
           }
         }
       }
     }
   }`,
-    "AudioPlayer.swift seekTo ready-wait & safe resume"
+    "AudioPlayer.swift seekTo detach-tap & fresh-reinstall"
   );
-  console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (ready-wait & safe seek)");
+  console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (seekTo tap detach/reinstall)");
 }
 
 fs.writeFileSync(playerSwiftPath, playerSwift, "utf8");

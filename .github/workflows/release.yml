@@ -60,6 +60,22 @@ jobs:
             -PreactNativeArchitectures=arm64-v8a \
             -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1536m -Dfile.encoding=UTF-8"
 
+      - name: Verify Android Audio FX compiled into APK
+        run: |
+          python3 - <<'PY'
+          import zipfile, sys
+          apk = "android/app/build/outputs/apk/release/app-release.apk"
+          with zipfile.ZipFile(apk) as zf:
+            dex_names = [n for n in zf.namelist() if n.endswith(".dex")]
+            blob = b"".join(zf.read(n) for n in dex_names)
+          required = [b"Lexpo/modules/audio/MoeKoeAudioProcessor;", b"setAudioEffectMode"]
+          missing = [r.decode() for r in required if r not in blob]
+          if missing:
+            print("ERROR: Missing expected Android Audio FX symbols in APK DEX:", missing)
+            sys.exit(1)
+          print(f"Verified Android Audio FX symbols in {len(dex_names)} DEX files: {[r.decode() for r in required]}")
+          PY
+
       # 配置了 ANDROID_KEYSTORE_BASE64 等 secrets 时用正式密钥重签名，否则保留 debug 签名
       - name: Re-sign APK with release keystore
         env:

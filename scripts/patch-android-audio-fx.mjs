@@ -17,6 +17,18 @@ function mustReplace(content, target, replacement, label) {
   return content.replace(target, replacement);
 }
 
+// 0. Strip android.publication from expo-module.config.json so Expo autolinking builds from source
+const expoAudioRoot = path.resolve(androidDir, "../../../../../../..");
+const moduleConfigPath = path.join(expoAudioRoot, "expo-module.config.json");
+if (fs.existsSync(moduleConfigPath)) {
+  const moduleConfig = JSON.parse(fs.readFileSync(moduleConfigPath, "utf8"));
+  if (moduleConfig?.android?.publication) {
+    delete moduleConfig.android.publication;
+    fs.writeFileSync(moduleConfigPath, JSON.stringify(moduleConfig, null, 2) + "\n", "utf8");
+    console.log("[patch-android-audio-fx] Removed android.publication from expo-module.config.json (forcing source build)");
+  }
+}
+
 // 1. Write MoeKoeAudioProcessor.kt (Media3 BaseAudioProcessor with all 6 real-time DSP effects)
 const processorKtPath = path.join(androidDir, "MoeKoeAudioProcessor.kt");
 const processorKt = `package expo.modules.audio
@@ -186,7 +198,9 @@ class MoeKoeAudioProcessor : BaseAudioProcessor() {
   private var revHpPrevL = 0f
   private var revHpPrevR = 0f
   private var sampleRate = 44100.0
+  private var inputChannelCount = 2
   private var configuredEncoding = C.ENCODING_PCM_16BIT
+  private var lastFxMode = MoeKoeAudioFxState.FX_OFF
 
   private val bassShelf = Biquad()
   private val vocalPeak = Biquad()
@@ -254,7 +268,7 @@ class MoeKoeAudioProcessor : BaseAudioProcessor() {
   }
 
   override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
-    if (inputAudioFormat.channelCount != 2 ||
+    if ((inputAudioFormat.channelCount != 1 && inputAudioFormat.channelCount != 2) ||
       (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT &&
         inputAudioFormat.encoding != C.ENCODING_PCM_FLOAT)
     ) {
@@ -262,12 +276,17 @@ class MoeKoeAudioProcessor : BaseAudioProcessor() {
     }
 
     sampleRate = if (inputAudioFormat.sampleRate > 0) inputAudioFormat.sampleRate.toDouble() else 44100.0
+    inputChannelCount = inputAudioFormat.channelCount
     configuredEncoding = inputAudioFormat.encoding
     bassShelf.setupLowShelf(sampleRate, 135.0, 7.0)
     vocalPeak.setupPeaking(sampleRate, 2400.0, 0.9, 5.5)
     crispAir.setupHighShelf(sampleRate, 6000.0, 3.0)
     resetDspState()
-    return inputAudioFormat
+    return if (inputChannelCount == 1) {
+      AudioFormat(inputAudioFormat.sampleRate, 2, inputAudioFormat.encoding)
+    } else {
+      inputAudioFormat
+    }
   }
 
   override fun onFlush(streamMetadata: StreamMetadata) {
@@ -285,17 +304,53 @@ class MoeKoeAudioProcessor : BaseAudioProcessor() {
     }
 
     val fxMode = MoeKoeAudioFxState.getEffectMode()
+    if (fxMode != lastFxMode) {
+      resetDspState()
+      lastFxMode = fxMode
+    }
+
+    val isFloat = configuredEncoding == C.ENCODING_PCM_FLOAT
+    val bytesPerSample = if (isFloat) 4 else 2
+    val bytesPerInFrame = bytesPerSample * inputChannelCount
+    val bytesPerOutFrame = bytesPerSample * 2
+    val frames = remaining / bytesPerInFrame
+    if (frames <= 0) {
+      return
+    }
+
     if (fxMode == MoeKoeAudioFxState.FX_OFF) {
-      val out = replaceOutputBuffer(remaining)
-      out.put(inputBuffer)
+      if (inputChannelCount == 2) {
+        val bytesToCopy = frames * bytesPerInFrame
+        val out = replaceOutputBuffer(bytesToCopy)
+        if (bytesToCopy == remaining) {
+          out.put(inputBuffer)
+        } else {
+          val slice = inputBuffer.slice()
+          slice.limit(bytesToCopy)
+          out.put(slice)
+          inputBuffer.position(inputBuffer.position() + bytesToCopy)
+        }
+        out.flip()
+        return
+      }
+
+      val out = replaceOutputBuffer(frames * bytesPerOutFrame)
+      for (i in 0 until frames) {
+        if (isFloat) {
+          val s = inputBuffer.getFloat()
+          out.putFloat(s)
+          out.putFloat(s)
+        } else {
+          val s = inputBuffer.getShort()
+          out.putShort(s)
+          out.putShort(s)
+        }
+      }
       out.flip()
       return
     }
 
-    val isFloat = configuredEncoding == C.ENCODING_PCM_FLOAT
-    val bytesPerFrame = if (isFloat) 8 else 4
-    val frames = remaining / bytesPerFrame
-    val out = replaceOutputBuffer(remaining)
+    val out = replaceOutputBuffer(frames * bytesPerOutFrame)
 
     val sr = if (sampleRate > 0.0) sampleRate else 44100.0
     val phaseInc = (2.0 * PI / 9.0) / sr
@@ -331,8 +386,16 @@ class MoeKoeAudioProcessor : BaseAudioProcessor() {
     }
 
     for (i in 0 until frames) {
-      var l = if (isFloat) inputBuffer.getFloat() else inputBuffer.getShort() / 32768.0f
-      var r = if (isFloat) inputBuffer.getFloat() else inputBuffer.getShort() / 32768.0f
+      var l: Float
+      var r: Float
+      if (inputChannelCount == 1) {
+        val s = if (isFloat) inputBuffer.getFloat() else inputBuffer.getShort() / 32768.0f
+        l = s
+        r = s
+      } else {
+        l = if (isFloat) inputBuffer.getFloat() else inputBuffer.getShort() / 32768.0f
+        r = if (isFloat) inputBuffer.getFloat() else inputBuffer.getShort() / 32768.0f
+      }
       if (!l.isFinite()) l = 0f
       if (!r.isFinite()) r = 0f
 
@@ -512,9 +575,6 @@ class MoeKoeAudioProcessor : BaseAudioProcessor() {
       }
     }
 
-    if (inputBuffer.hasRemaining()) {
-      out.put(inputBuffer)
-    }
     out.flip()
   }
 }
@@ -545,12 +605,12 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink`,
     context,
     object : DefaultRenderersFactory(context) {
       override fun buildAudioSink(
-        context: Context,
+        sinkContext: Context,
         enableFloatOutput: Boolean,
         enableAudioOutputPlaybackParams: Boolean
       ): AudioSink {
-        return DefaultAudioSink.Builder(context)
-          .setEnableFloatOutput(enableFloatOutput)
+        return DefaultAudioSink.Builder(sinkContext)
+          .setEnableFloatOutput(false)
           .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParams)
           .setAudioProcessors(arrayOf<AudioProcessor>(MoeKoeAudioProcessor()))
           .build()

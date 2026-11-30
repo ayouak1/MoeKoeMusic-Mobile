@@ -41,6 +41,7 @@ jobs:
           npm ci
           npm --prefix api install
           npm run generate:mobile-api
+          node ./scripts/patch-android-audio-fx.mjs
 
       - name: Prebuild Android project
         run: npx expo prebuild --platform android --no-install

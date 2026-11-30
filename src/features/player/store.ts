@@ -154,7 +154,11 @@ function applyNativeAudioEffect(mode: AudioEffectMode, player?: AudioPlayer | nu
     const mod = AudioModule as unknown as { setAudioEffectMode?: (m: string) => void };
     mod?.setAudioEffectMode?.(mode);
     const target = player ?? audioPlayer;
-    if (target && typeof (target as unknown as { setAudioSamplingEnabled?: (v: boolean) => void }).setAudioSamplingEnabled === "function") {
+    if (
+      Platform.OS === "ios" &&
+      target &&
+      typeof (target as unknown as { setAudioSamplingEnabled?: (v: boolean) => void }).setAudioSamplingEnabled === "function"
+    ) {
       (target as unknown as { setAudioSamplingEnabled: (v: boolean) => void }).setAudioSamplingEnabled(
         mode !== "off"
       );

@@ -57,7 +57,7 @@ jobs:
         working-directory: android
         run: |
           ./gradlew assembleRelease --no-daemon --max-workers=2 \
-            -PreactNativeArchitectures=arm64-v8a \
+            -PreactNativeArchitectures=arm64-v8a,x86_64 \
             -Dorg.gradle.jvmargs="-Xmx4096m -XX:MaxMetaspaceSize=1536m -Dfile.encoding=UTF-8"
 
       - name: Verify Android Audio FX compiled into APK

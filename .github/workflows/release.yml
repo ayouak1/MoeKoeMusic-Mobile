@@ -68,7 +68,7 @@ jobs:
           with zipfile.ZipFile(apk) as zf:
             dex_names = [n for n in zf.namelist() if n.endswith(".dex")]
             blob = b"".join(zf.read(n) for n in dex_names)
-          required = [b"Lexpo/modules/audio/MoeKoeAudioProcessor;", b"setAudioEffectMode"]
+          required = [b"Lexpo/modules/audio/MoeKoeAudioProcessor;", b"setAudioEffectMode", b"setHandleAudioBecomingNoisy"]
           missing = [r.decode() for r in required if r not in blob]
           if missing:
             print("ERROR: Missing expected Android Audio FX symbols in APK DEX:", missing)

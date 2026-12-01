@@ -28,7 +28,7 @@ const INITIAL_SETTINGS_STATE: SettingsState = {
   searchHistoryEnabled: true,
   preferredQuality: "320",
   lyricSize: "md",
-  mixWithOthers: true,
+  mixWithOthers: false,
   audioEffect: "off",
 };
 
@@ -99,6 +99,11 @@ export function hydrateSettings(): Promise<void> {
   if (!hydrationPromise) {
     hydrationPromise = (async () => {
       const stored = await readStoredAppearance();
+      const migratedV2 = Boolean(stored && stored.mixWithOthersMigratedV2 === true);
+      const mixWithOthers =
+        migratedV2 && stored && typeof stored.mixWithOthers === "boolean"
+          ? stored.mixWithOthers
+          : false;
       settingsStore.setState({
         themeMode: stored && isThemeMode(stored.themeMode) ? stored.themeMode : "system",
         accentId: stored && isAccentPresetId(stored.accentId) ? stored.accentId : DEFAULT_ACCENT_ID,
@@ -109,10 +114,18 @@ export function hydrateSettings(): Promise<void> {
         preferredQuality:
           stored && isAudioQuality(stored.preferredQuality) ? stored.preferredQuality : "320",
         lyricSize: stored && isLyricSizePreset(stored.lyricSize) ? stored.lyricSize : "md",
-        mixWithOthers: stored && typeof stored.mixWithOthers === "boolean" ? stored.mixWithOthers : true,
+        mixWithOthers,
         audioEffect: stored && isAudioEffectMode(stored.audioEffect) ? stored.audioEffect : "off",
         hydrated: true,
       });
+      if (!migratedV2) {
+        persist();
+      }
+      void setAudioModeAsync({
+        playsInSilentMode: true,
+        shouldPlayInBackground: true,
+        interruptionMode: mixWithOthers ? "mixWithOthers" : "doNotMix",
+      }).catch(() => undefined);
     })().catch(() => {
       settingsStore.setState({ hydrated: true });
     });
@@ -130,6 +143,7 @@ function persist() {
     preferredQuality,
     lyricSize,
     mixWithOthers,
+    mixWithOthersMigratedV2: true,
     audioEffect,
   });
 }

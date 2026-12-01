@@ -1417,6 +1417,35 @@ if (!moduleSwift.includes('Function("setAudioEffectMode")')) {
   fs.writeFileSync(moduleSwiftPath, moduleSwift, "utf8");
   console.log("[patch-ios-audio-fx] Patched AudioModule.swift (module-level)");
 }
+if (!moduleSwift.includes("player.wasPlaying = false")) {
+  moduleSwift = mustReplace(
+    moduleSwift,
+    `    switch reason {
+    case .oldDeviceUnavailable:
+      pauseAllPlayers()
+    default:`,
+    `    switch reason {
+    case .oldDeviceUnavailable:
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.registry.allPlayables.forEach { playable in
+          if let player = playable as? AudioPlayer {
+            if player.isPlaying || player.ref.rate > 0 || player.ref.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+              player.wasPlaying = false
+              player.pause()
+            }
+          } else if playable.isPlaying {
+            playable.wasPlaying = false
+            playable.pause()
+          }
+        }
+      }
+    default:`,
+    "AudioModule.swift oldDeviceUnavailable main-thread pause"
+  );
+  fs.writeFileSync(moduleSwiftPath, moduleSwift, "utf8");
+  console.log("[patch-ios-audio-fx] Patched AudioModule.swift (oldDeviceUnavailable)");
+}
 
 // 5. Patch AudioUtils.swift: enable AVURLAssetPreferPreciseDurationAndTimingKey ONLY for local file:// URLs
 //    (avoids remote HTTP MP3 silent-decoder bug while giving exact sample-accurate local seek)
@@ -1484,4 +1513,79 @@ if (!mediaController.includes("await player.seekTo(seconds: targetSeconds)")) {
   );
   fs.writeFileSync(mediaControllerPath, mediaController, "utf8");
   console.log("[patch-ios-audio-fx] Patched MediaController.swift (safe lock screen seek)");
+}
+if (!mediaController.includes("remoteCommandCenter.togglePlayPauseCommand.removeTarget(nil)")) {
+  mediaController = mustReplace(
+    mediaController,
+    `  private func enableRemoteCommands(options: LockScreenOptions?) {
+    remoteCommandCenter.playCommand.addTarget { [weak self] _ in`,
+    `  private func enableRemoteCommands(options: LockScreenOptions?) {
+    remoteCommandCenter.playCommand.removeTarget(nil)
+    remoteCommandCenter.pauseCommand.removeTarget(nil)
+    remoteCommandCenter.togglePlayPauseCommand.removeTarget(nil)
+    remoteCommandCenter.changePlaybackPositionCommand.removeTarget(nil)
+    remoteCommandCenter.skipForwardCommand.removeTarget(nil)
+    remoteCommandCenter.skipBackwardCommand.removeTarget(nil)
+
+    remoteCommandCenter.playCommand.addTarget { [weak self] _ in`,
+    "MediaController.swift deduplicate enableRemoteCommands targets"
+  );
+  mediaController = mustReplace(
+    mediaController,
+    `    remoteCommandCenter.pauseCommand.addTarget { [weak self] _ in
+      guard let player = self?.activePlayer else {
+        return .commandFailed
+      }
+
+      player.ref.pause()
+      return .success
+    }
+
+    remoteCommandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
+      guard let player = self?.activePlayer else {
+        return .commandFailed
+      }
+
+      if player.isPlaying {
+        player.ref.pause()
+      } else {`,
+    `    remoteCommandCenter.pauseCommand.addTarget { [weak self] _ in
+      guard let player = self?.activePlayer else {
+        return .commandFailed
+      }
+
+      player.pause()
+      return .success
+    }
+
+    remoteCommandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
+      guard let player = self?.activePlayer else {
+        return .commandFailed
+      }
+
+      if player.isPlaying || player.ref.rate > 0 || player.ref.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+        player.pause()
+      } else {`,
+    "MediaController.swift safe pauseCommand and togglePlayPauseCommand"
+  );
+  mediaController = mustReplace(
+    mediaController,
+    `    // Remove event targets
+    remoteCommandCenter.playCommand.removeTarget(self)
+    remoteCommandCenter.pauseCommand.removeTarget(self)
+    remoteCommandCenter.togglePlayPauseCommand.removeTarget(self)
+    remoteCommandCenter.changePlaybackPositionCommand.removeTarget(self)
+    remoteCommandCenter.skipForwardCommand.removeTarget(self)
+    remoteCommandCenter.skipBackwardCommand.removeTarget(self)`,
+    `    // Remove event targets
+    remoteCommandCenter.playCommand.removeTarget(nil)
+    remoteCommandCenter.pauseCommand.removeTarget(nil)
+    remoteCommandCenter.togglePlayPauseCommand.removeTarget(nil)
+    remoteCommandCenter.changePlaybackPositionCommand.removeTarget(nil)
+    remoteCommandCenter.skipForwardCommand.removeTarget(nil)
+    remoteCommandCenter.skipBackwardCommand.removeTarget(nil)`,
+    "MediaController.swift removeTarget(nil) on disableRemoteCommands"
+  );
+  fs.writeFileSync(mediaControllerPath, mediaController, "utf8");
+  console.log("[patch-ios-audio-fx] Patched MediaController.swift (remote command cleanup)");
 }

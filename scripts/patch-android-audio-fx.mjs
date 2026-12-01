@@ -620,10 +620,27 @@ import androidx.media3.exoplayer.audio.DefaultAudioSink`,
     "AudioPlayer.kt ExoPlayer renderersFactory"
   );
   fs.writeFileSync(playerKtPath, playerKt, "utf8");
-  console.log("[patch-android-audio-fx] Patched AudioPlayer.kt");
+  console.log("[patch-android-audio-fx] Patched AudioPlayer.kt (renderersFactory)");
+}
+if (!playerKt.includes("setHandleAudioBecomingNoisy(true)")) {
+  playerKt = mustReplace(
+    playerKt,
+    "    .setAudioAttributes(AudioAttributes.DEFAULT, false)",
+    `    .setAudioAttributes(
+      AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+        .build(),
+      false
+    )
+    .setHandleAudioBecomingNoisy(true)`,
+    "AudioPlayer.kt becomingNoisy and media AudioAttributes"
+  );
+  fs.writeFileSync(playerKtPath, playerKt, "utf8");
+  console.log("[patch-android-audio-fx] Patched AudioPlayer.kt (becomingNoisy)");
 }
 
-// 3. Patch AudioModule.kt to expose module-level setAudioEffectMode
+// 3. Patch AudioModule.kt to expose module-level setAudioEffectMode & full music audio focus
 const moduleKtPath = path.join(androidDir, "AudioModule.kt");
 let moduleKt = fs.readFileSync(moduleKtPath, "utf8");
 if (!moduleKt.includes('Function("setAudioEffectMode")')) {
@@ -638,5 +655,70 @@ if (!moduleKt.includes('Function("setAudioEffectMode")')) {
     "AudioModule.kt setAudioEffectMode"
   );
   fs.writeFileSync(moduleKtPath, moduleKt, "utf8");
-  console.log("[patch-android-audio-fx] Patched AudioModule.kt");
+  console.log("[patch-android-audio-fx] Patched AudioModule.kt (setAudioEffectMode)");
+}
+if (!moduleKt.includes("setUsage(AudioAttributes.USAGE_MEDIA)")) {
+  moduleKt = mustReplace(
+    moduleKt,
+    `      val requestType = interruptionMode?.let {
+        if (it == InterruptionMode.DO_NOT_MIX) {
+          AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+        } else {
+          AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        }
+      } ?: AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+      audioFocusRequest = AudioFocusRequest.Builder(requestType).run {
+        setAudioAttributes(
+          AudioAttributes.Builder()
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        )`,
+    `      val requestType = interruptionMode?.let {
+        if (it == InterruptionMode.DO_NOT_MIX) {
+          AudioManager.AUDIOFOCUS_GAIN
+        } else {
+          AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+        }
+      } ?: AudioManager.AUDIOFOCUS_GAIN
+      audioFocusRequest = AudioFocusRequest.Builder(requestType).run {
+        setAudioAttributes(
+          AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        )`,
+    "AudioModule.kt requestAudioFocus API >= 26"
+  );
+  moduleKt = mustReplace(
+    moduleKt,
+    `      val requestType = if (interruptionMode == InterruptionMode.DO_NOT_MIX) {
+        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+      } else {
+        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+      }`,
+    `      val requestType = if (interruptionMode == InterruptionMode.DO_NOT_MIX) {
+        AudioManager.AUDIOFOCUS_GAIN
+      } else {
+        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK
+      }`,
+    "AudioModule.kt requestAudioFocus legacy"
+  );
+  moduleKt = mustReplace(
+    moduleKt,
+    "      allowsBackgroundRecording = mode.allowsBackgroundRecording",
+    `      allowsBackgroundRecording = mode.allowsBackgroundRecording
+
+      if (interruptionMode == InterruptionMode.MIX_WITH_OTHERS) {
+        releaseAudioFocus()
+      } else {
+        runOnMain {
+          if (allPlayables.any { it.isPlaying }) {
+            requestAudioFocus()
+          }
+        }
+      }`,
+    "AudioModule.kt setAudioModeAsync focus sync"
+  );
+  fs.writeFileSync(moduleKtPath, moduleKt, "utf8");
+  console.log("[patch-android-audio-fx] Patched AudioModule.kt (audio focus)");
 }

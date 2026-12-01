@@ -9,6 +9,7 @@ export type StoredAppearance = {
   preferredQuality?: unknown;
   lyricSize?: unknown;
   mixWithOthers?: unknown;
+  mixWithOthersMigratedV2?: unknown;
   audioEffect?: unknown;
 };
 
@@ -30,6 +31,7 @@ export async function writeStoredAppearance(value: {
   preferredQuality: string;
   lyricSize: string;
   mixWithOthers: boolean;
+  mixWithOthersMigratedV2?: boolean;
   audioEffect: string;
 }): Promise<void> {
   try {

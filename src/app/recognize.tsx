@@ -34,22 +34,27 @@ import {
   type PcmChunk,
   type RecognizeMatch,
 } from '@/features/recognize/recognize-api';
+import { getSettingsSnapshot } from '@/features/settings/store';
 import { usePalette } from '@/hooks/use-palette';
 
 type Status = 'idle' | 'recording' | 'recognizing' | 'success' | 'failed';
 
 /** 与 player/store 的全局播放配置保持一致，录音结束后恢复。 */
-const PLAYBACK_AUDIO_MODE = {
-  allowsRecording: false,
-  playsInSilentMode: true,
-  shouldPlayInBackground: true,
-  interruptionMode: 'mixWithOthers',
-} as const;
+function getPlaybackAudioMode() {
+  return {
+    allowsRecording: false,
+    playsInSilentMode: true,
+    shouldPlayInBackground: true,
+    interruptionMode: getSettingsSnapshot().mixWithOthers ? 'mixWithOthers' : 'doNotMix',
+  } as const;
+}
 
-const RECORDING_AUDIO_MODE = {
-  ...PLAYBACK_AUDIO_MODE,
-  allowsRecording: true,
-} as const;
+function getRecordingAudioMode() {
+  return {
+    ...getPlaybackAudioMode(),
+    allowsRecording: true,
+  } as const;
+}
 
 const CARD_GAP = 14;
 
@@ -147,7 +152,7 @@ export default function RecognizeScreen() {
       } catch {
         // 未开始录音时 stop 可能抛错，忽略
       }
-      void setAudioModeAsync(PLAYBACK_AUDIO_MODE).catch(() => undefined);
+      void setAudioModeAsync(getPlaybackAudioMode()).catch(() => undefined);
     };
   }, []);
 
@@ -189,10 +194,10 @@ export default function RecognizeScreen() {
     setSeconds(0);
 
     try {
-      await setAudioModeAsync(RECORDING_AUDIO_MODE);
+      await setAudioModeAsync(getRecordingAudioMode());
       await stream.start();
     } catch (error) {
-      void setAudioModeAsync(PLAYBACK_AUDIO_MODE).catch(() => undefined);
+      void setAudioModeAsync(getPlaybackAudioMode()).catch(() => undefined);
       setStatus('failed');
       setErrorMsg(error instanceof Error ? error.message : '无法启动录音');
       return;
@@ -223,7 +228,7 @@ export default function RecognizeScreen() {
     } catch {
       // 忽略重复 stop
     }
-    void setAudioModeAsync(PLAYBACK_AUDIO_MODE).catch(() => undefined);
+    void setAudioModeAsync(getPlaybackAudioMode()).catch(() => undefined);
     void runRecognize();
   }
 

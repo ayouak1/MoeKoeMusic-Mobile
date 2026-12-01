@@ -288,7 +288,7 @@ export default function SettingsScreen() {
                     允许与其他应用同时播放
                   </Text>
                   <Text color={palette.textTertiary} fontSize={12}>
-                    关闭后将独占音频焦点，其他应用播放时自动暂停
+                    关闭后独占音频焦点，支持锁屏控制与取下耳机自动暂停
                   </Text>
                 </YStack>
                 <Switch

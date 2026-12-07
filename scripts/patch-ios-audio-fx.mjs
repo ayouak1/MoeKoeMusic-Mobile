@@ -288,6 +288,10 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
     `  if (processingFormat->mFormatFlags & kAudioFormatFlagIsNonInterleaved) {
     context->isNonInterleaved = true;
   }
+  Boolean isFloat32 =
+    (processingFormat->mFormatFlags & kAudioFormatFlagIsFloat) != 0 &&
+    processingFormat->mBitsPerChannel == 32;
+  context->supportedTapProcessingFormat = isFloat32;
   double sr = processingFormat->mSampleRate > 0 ? processingFormat->mSampleRate : 44100.0;
   context->sampleRate = sr;
   context->panPhase = 0.0;
@@ -348,7 +352,7 @@ static inline void mkProcessBiquad(MoeKoeBiquad *bq, float *l, float *r) {
   }
 
   int fxMode = atomic_load(&g_moekoeFxMode);
-  if (fxMode != MoeKoeFxOff && bufferListInOut && framesToProcess > 0) {
+  if (fxMode != MoeKoeFxOff && context->supportedTapProcessingFormat && bufferListInOut && framesToProcess > 0) {
     BOOL nonInterleaved = context->isNonInterleaved;
     Float32 *left = NULL;
     Float32 *right = NULL;
@@ -1588,4 +1592,151 @@ if (!mediaController.includes("remoteCommandCenter.togglePlayPauseCommand.remove
   );
   fs.writeFileSync(mediaControllerPath, mediaController, "utf8");
   console.log("[patch-ios-audio-fx] Patched MediaController.swift (remote command cleanup)");
+}
+
+// 7. Harden AudioPlayer.swift: avoid mutating audioMix while rate > 0 and recover on AVPlayerItemPlaybackStalled
+let latestPlayerSwift = fs.readFileSync(playerSwiftPath, "utf8");
+if (!latestPlayerSwift.includes("private func installTapSafely()")) {
+  latestPlayerSwift = mustReplace(
+    latestPlayerSwift,
+    `  private var shouldResumeAfterPendingSeek = false`,
+    `  private var shouldResumeAfterPendingSeek = false
+  private var stalledObserver: NSObjectProtocol?
+
+  private func installTapSafely() {
+    onMainSync {
+      guard self.isLoaded, !self.isSeeking else {
+        return
+      }
+      if self.audioProcessor?.isTapInstalled == true {
+        self.tapInstalled = true
+        return
+      }
+      let savedRate = self.ref.rate
+      if savedRate > 0 {
+        self.ref.pause()
+      }
+      self.installTap()
+      if savedRate > 0 && !self.isSeeking {
+        self.ref.rate = savedRate
+      }
+    }
+  }`,
+    "AudioPlayer.swift installTapSafely"
+  );
+
+  latestPlayerSwift = latestPlayerSwift.replace(
+    `      self.addPlaybackEndNotification()
+      self.registerTimeObserver()
+      self.ref.rate = rate`,
+    `      if !self.isSeeking,
+         self.isLoaded,
+         self.audioProcessor?.isTapInstalled != true,
+         (self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0) {
+        self.installTap()
+        self.shouldInstallAudioTap = false
+      }
+      self.addPlaybackEndNotification()
+      self.registerTimeObserver()
+      self.ref.rate = rate`
+  );
+
+  latestPlayerSwift = latestPlayerSwift.replace(
+    `          if !self.isSeeking,
+             (self.shouldInstallAudioTap || self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0) {
+            self.installTap()
+            self.shouldInstallAudioTap = false
+          }`,
+    `          if !self.isSeeking,
+             (self.shouldInstallAudioTap || self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0) {
+            self.installTapSafely()
+            self.shouldInstallAudioTap = false
+          }`
+  );
+
+  latestPlayerSwift = latestPlayerSwift.replace(
+    `        if !self.isSeeking,
+           self.isLoaded,
+           self.audioProcessor?.isTapInstalled != true,
+           (self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0) {
+          self.installTap()
+        }`,
+    `        if !self.isSeeking,
+           self.isLoaded,
+           self.audioProcessor?.isTapInstalled != true,
+           (self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0) {
+          self.installTapSafely()
+        }`
+  );
+
+  latestPlayerSwift = latestPlayerSwift.replace(
+    `      if !self.isSeeking,
+         (self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0),
+         self.audioProcessor?.isTapInstalled != true,
+         self.isLoaded {
+        self.installTap()
+      }`,
+    `      if !self.isSeeking,
+         (self.samplingEnabled || AudioTapProcessor.currentEffectMode() != 0),
+         self.audioProcessor?.isTapInstalled != true,
+         self.isLoaded {
+        self.installTapSafely()
+      }`
+  );
+
+  latestPlayerSwift = mustReplace(
+    latestPlayerSwift,
+    `    if let endObserver {
+      NotificationCenter.default.removeObserver(endObserver)
+    }`,
+    `    if let endObserver {
+      NotificationCenter.default.removeObserver(endObserver)
+    }
+    if let stalledObserver {
+      NotificationCenter.default.removeObserver(stalledObserver)
+      self.stalledObserver = nil
+    }
+    stalledObserver = NotificationCenter.default.addObserver(
+      forName: .AVPlayerItemPlaybackStalled,
+      object: ref.currentItem,
+      queue: .main
+    ) { [weak self] _ in
+      guard let self, !self.isSeeking else {
+        return
+      }
+      if self.isPlaying || self.ref.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+          guard let self, !self.isSeeking else {
+            return
+          }
+          if self.ref.currentItem?.status == .readyToPlay,
+             self.ref.rate == 0,
+             self.wasPlaying || self.ref.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+            self.ref.play()
+          }
+        }
+      }
+    }`,
+    "AudioPlayer.swift AVPlayerItemPlaybackStalled observer"
+  );
+
+  latestPlayerSwift = mustReplace(
+    latestPlayerSwift,
+    `      if let endObserver = self.endObserver {
+        NotificationCenter.default.removeObserver(endObserver)
+        self.endObserver = nil
+      }`,
+    `      if let endObserver = self.endObserver {
+        NotificationCenter.default.removeObserver(endObserver)
+        self.endObserver = nil
+      }
+      if let stalledObserver = self.stalledObserver {
+        NotificationCenter.default.removeObserver(stalledObserver)
+        self.stalledObserver = nil
+      }`,
+    "AudioPlayer.swift teardownPlayer stalledObserver cleanup"
+  );
+
+  fs.writeFileSync(playerSwiftPath, latestPlayerSwift, "utf8");
+  console.log("[patch-ios-audio-fx] Patched AudioPlayer.swift (safe audioMix attach & stall recovery)");
 }

@@ -132,6 +132,64 @@ let queueGeneration = 0;
 let sleepTimeout: ReturnType<typeof setTimeout> | null = null;
 let sleepTickInterval: ReturnType<typeof setInterval> | null = null;
 const playNextHashes = new Set<string>();
+let lastProgressPositionMs = 0;
+let lastProgressAt = 0;
+let stallRecoveryCount = 0;
+let stallRecoveryInFlight = false;
+
+function resetStallWatchdog(positionMs = 0) {
+  lastProgressPositionMs = positionMs;
+  lastProgressAt = Date.now();
+  stallRecoveryCount = 0;
+  stallRecoveryInFlight = false;
+}
+
+async function recoverStalledIosPlayback(expectedLoadSeq: number, resumePosMs: number) {
+  if (stallRecoveryInFlight || expectedLoadSeq !== loadSequence) {
+    return;
+  }
+  const player = audioPlayer;
+  const track = playerStore.getState().track;
+  if (!player || !track || activeTrackHash !== track.hash) {
+    return;
+  }
+
+  stallRecoveryInFlight = true;
+  stallRecoveryCount += 1;
+  try {
+    const localUri =
+      isRemoteHttpUri(activePlaybackUri) && activeRemoteUri
+        ? getStreamCachedUri(activeTrackHash, activeTrackQuality, activeRemoteUri)
+        : null;
+
+    if (localUri && isRemoteHttpUri(activePlaybackUri)) {
+      setProtectedStreamUri(localUri);
+      player.pause();
+      player.replace({ uri: localUri });
+      activePlaybackUri = localUri;
+      const currentRate = playerStore.getState().playbackRate;
+      if (currentRate !== 1) {
+        player.setPlaybackRate(currentRate);
+      }
+      lastSeekAt = Date.now();
+      await player.seekTo(Math.max(0, resumePosMs) / 1000);
+      lastSeekAt = Date.now();
+    } else {
+      lastSeekAt = Date.now();
+      await player.seekTo(Math.max(0, resumePosMs) / 1000);
+      lastSeekAt = Date.now();
+    }
+
+    if (expectedLoadSeq === loadSequence && audioPlayer === player && desiredPlaying && !player.playing) {
+      player.play();
+    }
+    lastProgressAt = Date.now();
+  } catch {
+    // 忽略瞬时恢复异常，保留下一次状态回调机会
+  } finally {
+    stallRecoveryInFlight = false;
+  }
+}
 
 // expo-audio 单 player 的锁屏/通知栏没有上一首/下一首命令(原生侧明确移除),
 // 只有 播放暂停+进度条+±10 秒;切歌按钮需迁移原生队列(AudioPlaylist),暂不做。
@@ -190,8 +248,11 @@ function ensureAudioPlayer(): AudioPlayer {
 
 function handlePlaybackStatus(status: AudioStatus) {
   const current = progressStore.getState();
+  const nextPositionMs = seekingActive
+    ? current.positionMs
+    : Math.max(0, Math.round(status.currentTime * 1000));
   progressStore.setState({
-    positionMs: seekingActive ? current.positionMs : Math.max(0, Math.round(status.currentTime * 1000)),
+    positionMs: nextPositionMs,
     durationMs: status.duration > 0 ? Math.round(status.duration * 1000) : current.durationMs,
   });
 
@@ -212,6 +273,26 @@ function handlePlaybackStatus(status: AudioStatus) {
   const buffering = seekingActive ? state.buffering : status.isBuffering && !status.playing;
   if (state.playing !== playing || state.buffering !== buffering) {
     playerStore.setState({ playing, buffering });
+  }
+
+  if (Platform.OS === 'ios') {
+    const now = Date.now();
+    if (!desiredPlaying || seekingActive || state.loading || status.didJustFinish) {
+      lastProgressPositionMs = nextPositionMs;
+      lastProgressAt = now;
+    } else if (Math.abs(nextPositionMs - lastProgressPositionMs) >= 250) {
+      lastProgressPositionMs = nextPositionMs;
+      lastProgressAt = now;
+    } else if (
+      !stallRecoveryInFlight &&
+      stallRecoveryCount < 2 &&
+      lastProgressAt > 0 &&
+      now - lastProgressAt >= 4500 &&
+      now - lastSeekAt >= 4500
+    ) {
+      lastProgressAt = now;
+      void recoverStalledIosPlayback(loadSequence, nextPositionMs);
+    }
   }
 
   if (status.didJustFinish && !seekingActive && Date.now() - lastSeekAt > 2000) {
@@ -299,6 +380,7 @@ async function loadTrackAt(index: number, options?: { autoplay?: boolean }) {
   const sequence = ++loadSequence;
   seekSequence += 1;
   seekingActive = false;
+  resetStallWatchdog(0);
   if (seekingHoldTimer) {
     clearTimeout(seekingHoldTimer);
     seekingHoldTimer = null;
@@ -692,8 +774,16 @@ export const playerActions = {
     }
   },
 
+  syncModeFromSettings() {
+    const storedMode = getSettingsSnapshot().playMode;
+    if (playerStore.getState().mode !== storedMode) {
+      playerStore.setState({ mode: storedMode });
+    }
+  },
+
   setMode(mode: PlayMode) {
     playerStore.setState({ mode });
+    settingsActions.setPlayMode(mode);
   },
 
   cycleMode() {
@@ -701,6 +791,7 @@ export const playerActions = {
     const order: PlayMode[] = ['sequence', 'shuffle', 'single', 'none'];
     const next = order[(order.indexOf(mode) + 1) % order.length];
     playerStore.setState({ mode: next });
+    settingsActions.setPlayMode(next);
     return next;
   },
 

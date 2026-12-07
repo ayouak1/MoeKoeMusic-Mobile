@@ -2,6 +2,7 @@ import { setAudioModeAsync } from "expo-audio";
 import { useSyncExternalStore } from "react";
 
 import { DEFAULT_ACCENT_ID, isAccentPresetId, type AccentPresetId } from "@/constants/accents";
+import type { PlayMode } from "@/features/player/types";
 
 import { readStoredAppearance, writeStoredAppearance } from "./storage";
 
@@ -19,6 +20,7 @@ export type SettingsState = {
   lyricSize: LyricSizePreset;
   mixWithOthers: boolean;
   audioEffect: AudioEffectMode;
+  playMode: PlayMode;
 };
 
 const INITIAL_SETTINGS_STATE: SettingsState = {
@@ -30,6 +32,7 @@ const INITIAL_SETTINGS_STATE: SettingsState = {
   lyricSize: "md",
   mixWithOthers: false,
   audioEffect: "off",
+  playMode: "sequence",
 };
 
 function createStore<T extends object>(initial: T) {
@@ -88,6 +91,10 @@ function isAudioEffectMode(value: unknown): value is AudioEffectMode {
   );
 }
 
+function isPlayMode(value: unknown): value is PlayMode {
+  return value === "sequence" || value === "shuffle" || value === "single" || value === "none";
+}
+
 function isLyricSizePreset(value: unknown): value is LyricSizePreset {
   return value === "sm" || value === "md" || value === "lg";
 }
@@ -116,6 +123,7 @@ export function hydrateSettings(): Promise<void> {
         lyricSize: stored && isLyricSizePreset(stored.lyricSize) ? stored.lyricSize : "md",
         mixWithOthers,
         audioEffect: stored && isAudioEffectMode(stored.audioEffect) ? stored.audioEffect : "off",
+        playMode: stored && isPlayMode(stored.playMode) ? stored.playMode : "sequence",
         hydrated: true,
       });
       if (!migratedV2) {
@@ -134,8 +142,16 @@ export function hydrateSettings(): Promise<void> {
 }
 
 function persist() {
-  const { themeMode, accentId, searchHistoryEnabled, preferredQuality, lyricSize, mixWithOthers, audioEffect } =
-    settingsStore.getState();
+  const {
+    themeMode,
+    accentId,
+    searchHistoryEnabled,
+    preferredQuality,
+    lyricSize,
+    mixWithOthers,
+    audioEffect,
+    playMode,
+  } = settingsStore.getState();
   void writeStoredAppearance({
     themeMode,
     accentId,
@@ -145,6 +161,7 @@ function persist() {
     mixWithOthers,
     mixWithOthersMigratedV2: true,
     audioEffect,
+    playMode,
   });
 }
 
@@ -175,6 +192,10 @@ export const settingsActions = {
   },
   setAudioEffect(audioEffect: AudioEffectMode) {
     settingsStore.setState({ audioEffect });
+    persist();
+  },
+  setPlayMode(playMode: PlayMode) {
+    settingsStore.setState({ playMode });
     persist();
   },
   setMixWithOthers(mixWithOthers: boolean) {

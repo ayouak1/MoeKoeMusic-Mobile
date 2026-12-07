@@ -10,6 +10,7 @@ import { profileMediaActions } from '@/features/account/profile-media-store';
 import { autoCheckAndClaimVipOnLaunch } from '@/features/account/vip-api';
 import { offlineCacheActions } from '@/features/player/cache-store';
 import { playHistoryActions } from '@/features/player/history-store';
+import { playerActions } from '@/features/player/store';
 import { searchHistoryActions } from '@/features/search/history-store';
 import { hydrateSettings, useSettingsHydrated } from '@/features/settings/store';
 import { ToastHost } from '@/components/ui/toast';
@@ -45,6 +46,7 @@ export default function RootLayout() {
 
   useEffect(() => {
     if (hydrated) {
+      playerActions.syncModeFromSettings();
       void SplashScreen.hideAsync().catch(() => undefined);
       void autoCheckAndClaimVipOnLaunch();
     }

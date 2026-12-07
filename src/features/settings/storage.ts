@@ -11,6 +11,7 @@ export type StoredAppearance = {
   mixWithOthers?: unknown;
   mixWithOthersMigratedV2?: unknown;
   audioEffect?: unknown;
+  playMode?: unknown;
 };
 
 export async function readStoredAppearance(): Promise<StoredAppearance | null> {
@@ -33,6 +34,7 @@ export async function writeStoredAppearance(value: {
   mixWithOthers: boolean;
   mixWithOthersMigratedV2?: boolean;
   audioEffect: string;
+  playMode?: string;
 }): Promise<void> {
   try {
     await SecureStore.setItemAsync(STORAGE_KEY, JSON.stringify(value));

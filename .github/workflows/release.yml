@@ -39,7 +39,8 @@ jobs:
       - name: Install dependencies
         run: |
           npm ci
-          cp -R api /tmp/api-build && npm --prefix /tmp/api-build install --no-package-lock --no-audit --no-fund && mv /tmp/api-build/node_modules api/node_modules && rm -rf /tmp/api-build
+          npm --prefix api install --omit=dev --no-package-lock --no-audit --no-fund
+          test -f api/node_modules/qrcode/lib/core/qrcode.js
           npm run generate:mobile-api
           node ./scripts/patch-android-audio-fx.mjs
 
@@ -134,7 +135,8 @@ jobs:
       - name: Install dependencies
         run: |
           npm ci
-          cp -R api /tmp/api-build && npm --prefix /tmp/api-build install --no-package-lock --no-audit --no-fund && mv /tmp/api-build/node_modules api/node_modules && rm -rf /tmp/api-build
+          npm --prefix api install --omit=dev --no-package-lock --no-audit --no-fund
+          test -f api/node_modules/qrcode/lib/core/qrcode.js
           npm run generate:mobile-api
           node ./scripts/patch-ios-audio-fx.mjs
 

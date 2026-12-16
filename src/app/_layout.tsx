@@ -3,11 +3,12 @@ import '@/global.css';
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
+import { AppState } from 'react-native';
 import { TamaguiProvider } from 'tamagui';
 
 import { profileMediaActions } from '@/features/account/profile-media-store';
-import { autoCheckAndClaimVipOnLaunch } from '@/features/account/vip-api';
+import { autoCheckAndClaimVipOnLaunch, refreshVipSilently } from '@/features/account/vip-api';
 import { offlineCacheActions } from '@/features/player/cache-store';
 import { playHistoryActions } from '@/features/player/history-store';
 import { playerActions } from '@/features/player/store';
@@ -44,12 +45,30 @@ export default function RootLayout() {
     };
   }, [isDark, palette]);
 
+  const appStateRef = useRef(AppState.currentState);
+
   useEffect(() => {
     if (hydrated) {
       playerActions.syncModeFromSettings();
       void SplashScreen.hideAsync().catch(() => undefined);
       void autoCheckAndClaimVipOnLaunch();
     }
+  }, [hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) {
+      return;
+    }
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      const prevState = appStateRef.current;
+      appStateRef.current = nextState;
+      if (prevState !== 'active' && nextState === 'active') {
+        void refreshVipSilently(false);
+      }
+    });
+    return () => {
+      subscription.remove();
+    };
   }, [hydrated]);
 
   if (!hydrated) {

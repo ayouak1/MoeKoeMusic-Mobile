@@ -1,5 +1,6 @@
+import { isKnownVipExpired, refreshVipSilently } from "@/features/account/vip-api";
 import type { AudioQuality } from "@/features/settings/store";
-import { pickText, toRecord, toRecords } from "@/lib/api-parse";
+import { pickNumber, pickText, toRecord, toRecords } from "@/lib/api-parse";
 import { normalizeDurationMs } from "@/lib/format";
 import { mobileApi } from "@/lib/kugou-api";
 
@@ -70,26 +71,27 @@ async function resolveQualityHashes(
   return map;
 }
 
-/** 解析歌曲真实播放地址；优先命中本地缓存，否则按音质探测并自动降级。 */
-export async function resolveSongSource(
-  track: PlayerTrack,
-  preferredQuality: AudioQuality = "320",
-  options?: { ignoreCache?: boolean }
-): Promise<ResolvedSongSource> {
-  if (!options?.ignoreCache) {
-    const cachedUri = offlineCacheActions.getCachedUri(track.hash);
-    if (cachedUri) {
-      return {
-        uri: cachedUri,
-        durationMs: track.durationMs ?? 0,
-        quality: offlineCacheActions.getCachedQuality(track.hash) ?? preferredQuality,
-        fromCache: true,
-      };
-    }
+function isSuspectedTrialClip(
+  body: Record<string, unknown>,
+  trackDurationMs: number,
+  bodyDurationMs: number
+): boolean {
+  if (pickNumber(body.is_free_part) === 1 || pickNumber(body.free_part) === 1) {
+    return true;
   }
+  if (trackDurationMs > 90_000 && bodyDurationMs > 0 && bodyDurationMs <= 75_000) {
+    return true;
+  }
+  return false;
+}
 
-  if (track.source === "cloud") {
-    return resolveCloudSource(track);
+async function resolveRemoteSongSource(
+  track: PlayerTrack,
+  preferredQuality: AudioQuality,
+  retriedAfterVip = false
+): Promise<ResolvedSongSource> {
+  if (!retriedAfterVip && isKnownVipExpired()) {
+    await refreshVipSilently(true).catch(() => false);
   }
 
   const qualityHashes =
@@ -118,14 +120,32 @@ export async function resolveSongSource(
       ];
 
       if (urls.length) {
+        const bodyDurationMs = normalizeDurationMs(body.timeLength);
+        if (
+          !retriedAfterVip &&
+          isSuspectedTrialClip(body, track.durationMs ?? 0, bodyDurationMs)
+        ) {
+          const renewed = await refreshVipSilently(true).catch(() => false);
+          if (renewed) {
+            return resolveRemoteSongSource(track, preferredQuality, true);
+          }
+        }
+
         return {
           uri: urls[0],
-          durationMs: normalizeDurationMs(body.timeLength) || track.durationMs || 0,
+          durationMs: bodyDurationMs || track.durationMs || 0,
           quality,
         };
       }
     } catch (error) {
       lastError = error;
+    }
+  }
+
+  if (lastStatus !== 3 && !retriedAfterVip) {
+    const renewed = await refreshVipSilently(true).catch(() => false);
+    if (renewed) {
+      return resolveRemoteSongSource(track, preferredQuality, true);
     }
   }
 
@@ -142,6 +162,31 @@ export async function resolveSongSource(
   }
 
   throw new PlaybackUnavailableError("这首歌需要 VIP，暂时无法播放");
+}
+
+/** 解析歌曲真实播放地址；优先命中本地缓存，否则按音质探测并自动降级。 */
+export async function resolveSongSource(
+  track: PlayerTrack,
+  preferredQuality: AudioQuality = "320",
+  options?: { ignoreCache?: boolean }
+): Promise<ResolvedSongSource> {
+  if (!options?.ignoreCache) {
+    const cachedUri = offlineCacheActions.getCachedUri(track.hash);
+    if (cachedUri) {
+      return {
+        uri: cachedUri,
+        durationMs: track.durationMs ?? 0,
+        quality: offlineCacheActions.getCachedQuality(track.hash) ?? preferredQuality,
+        fromCache: true,
+      };
+    }
+  }
+
+  if (track.source === "cloud") {
+    return resolveCloudSource(track);
+  }
+
+  return resolveRemoteSongSource(track, preferredQuality, false);
 }
 
 /** 云盘歌曲的播放地址走 mcloud 专用接口。 */

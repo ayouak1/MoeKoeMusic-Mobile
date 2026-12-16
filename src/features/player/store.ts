@@ -10,6 +10,7 @@ import {
 import { useSyncExternalStore } from 'react';
 import { Platform } from 'react-native';
 
+import { refreshVipSilently } from '@/features/account/vip-api';
 import { getSettingsSnapshot, settingsActions, type AudioEffectMode, type AudioQuality } from '@/features/settings/store';
 import { formatApiError } from '@/lib/api-parse';
 import { sizedImage } from '@/lib/format';
@@ -125,6 +126,7 @@ let activePlaybackUri = '';
 let activeRemoteUri = '';
 let activeTrackHash = '';
 let activeTrackQuality: AudioQuality = '320';
+let trialRecoveryAttemptedHash = '';
 let failStreak = 0;
 let advanceTimer: ReturnType<typeof setTimeout> | null = null;
 // 每次“建立新队列”都会自增；后台补齐歌单剩余曲目时靠它判断队列是否已被替换。
@@ -296,7 +298,78 @@ function handlePlaybackStatus(status: AudioStatus) {
   }
 
   if (status.didJustFinish && !seekingActive && Date.now() - lastSeekAt > 2000) {
+    const activeTrack = state.track;
+    const expectedDurationMs = activeTrack?.durationMs ?? 0;
+    if (
+      activeTrack &&
+      activeTrack.source !== 'cloud' &&
+      trialRecoveryAttemptedHash !== activeTrack.hash &&
+      expectedDurationMs > 95_000 &&
+      status.duration > 15 &&
+      status.duration < 75
+    ) {
+      trialRecoveryAttemptedHash = activeTrack.hash;
+      const resumePositionMs = Math.max(0, Math.round(status.currentTime * 1000 - 400));
+      void recoverTrialPlayback(activeTrack, resumePositionMs);
+      return;
+    }
     handleTrackFinished();
+  }
+}
+
+async function recoverTrialPlayback(track: PlayerTrack, resumePositionMs: number) {
+  const sequence = loadSequence;
+  try {
+    const renewed = await refreshVipSilently(true);
+    if (!renewed || sequence !== loadSequence || playerStore.getState().track?.hash !== track.hash) {
+      if (sequence === loadSequence && playerStore.getState().track?.hash === track.hash) {
+        handleTrackFinished();
+      }
+      return;
+    }
+
+    if (activeRemoteUri) {
+      invalidateStreamCache(track.hash, activeTrackQuality, activeRemoteUri);
+    }
+    const preferredQuality = getSettingsSnapshot().preferredQuality;
+    const source = await resolveSongSource(track, preferredQuality, { ignoreCache: true });
+    if (sequence !== loadSequence || playerStore.getState().track?.hash !== track.hash) {
+      return;
+    }
+
+    const isRemote = isRemoteHttpUri(source.uri);
+    activePlaybackUri = source.uri;
+    activeRemoteUri = isRemote ? source.uri : '';
+    activeTrackQuality = source.quality;
+    setProtectedStreamUri(source.uri);
+    if (Platform.OS === 'ios' && isRemote) {
+      void prefetchStreamCache(track.hash, source.quality, source.uri);
+    }
+
+    desiredPlaying = true;
+    lastSeekAt = Date.now();
+    const player = ensureAudioPlayer();
+    player.replace({ uri: source.uri });
+    const currentRate = playerStore.getState().playbackRate;
+    if (currentRate !== 1) {
+      player.setPlaybackRate(currentRate);
+    }
+    await player.seekTo(resumePositionMs / 1000).catch(() => undefined);
+    if (sequence !== loadSequence || playerStore.getState().track?.hash !== track.hash) {
+      return;
+    }
+    player.play();
+    playerStore.setState({
+      activeQuality: source.quality,
+      fromCache: Boolean(source.fromCache),
+    });
+    if (source.durationMs > 0) {
+      progressStore.setState({ durationMs: source.durationMs });
+    }
+  } catch {
+    if (sequence === loadSequence && playerStore.getState().track?.hash === track.hash) {
+      handleTrackFinished();
+    }
   }
 }
 
@@ -377,6 +450,7 @@ async function loadTrackAt(index: number, options?: { autoplay?: boolean }) {
   }
 
   playNextHashes.delete(track.hash);
+  trialRecoveryAttemptedHash = '';
   const sequence = ++loadSequence;
   seekSequence += 1;
   seekingActive = false;
